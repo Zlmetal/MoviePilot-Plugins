@@ -6,6 +6,8 @@
 2. 上游 `send()` 对纯文本有「每实例只发一次」的限流（first_text_sent），
    会把 cookie 失效通知悄悄吞掉；
 3. 旧补丁的发法无条件 `return None`，发不出去也报成功。
+4. 走 MP 通知链发图必然丢图（qqbot 只认 http(s) 图片 URL，企微域名又不在
+   SECURITY_IMAGE_DOMAINS 白名单里），所以 1.2.0 改成直连 QQ 富媒体接口。
 
 运行：python3 -m unittest tests.test_dwqq -v
 """
@@ -174,6 +176,19 @@ class PatchTest(unittest.TestCase):
         self.dwqq = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.dwqq)
 
+        # 渠道走 QQ 时投递走的是直连富媒体接口，不经过 post_message，
+        # 这里换成记录器，既能断言「发了几条」，也不会真去打网络。
+        self.delivered = []
+        self.deliver_ok = True
+        self.deliver_detail = "已发送文本"
+        dwqq = self.dwqq
+
+        def fake_deliver(title, content=None, image=None):
+            self.delivered.append({"title": title, "content": content, "image": image})
+            return self.deliver_ok, self.deliver_detail
+
+        dwqq._qq_deliver = fake_deliver
+
         self.plugin = self.dwqq.DynamicWeChatQQPatch()
         self.plugin.init_plugin({"enabled": True, "channel": "QQ"})
 
@@ -186,7 +201,9 @@ class PatchTest(unittest.TestCase):
         sent = []
         sender = self.helper.MySender("wechat", func=lambda **kw: sent.append(kw))
         sender.send("t", "c", None, force_send=True)
-        self.assertEqual(sent[0]["channel"], MessageChannel.QQ)
+        # 走 QQ 后不再经过 post_message，而是直连富媒体接口
+        self.assertEqual(sent, [])
+        self.assertEqual(self.delivered[0]["title"], "t")
 
     def test_send_wrapper_bypasses_first_text_limit(self):
         sent = []
@@ -194,7 +211,7 @@ class PatchTest(unittest.TestCase):
         self.assertIsNone(sender.send("第一条", "x"))
         # 原版会在第二条纯文本上直接 return，包装后必须仍能发出去
         self.assertIsNone(sender.send("第二条", "y"))
-        self.assertEqual(len(sent), 2)
+        self.assertEqual(len(self.delivered), 2)
 
     def test_wechat_available_pinned_true(self):
         plugin = self.owner()
@@ -208,7 +225,8 @@ class PatchTest(unittest.TestCase):
         plugin._wechat_available = False  # 上游已经判过「微信不可用」
         self.assertFalse(plugin._my_send.other_channel)
         asyncio.run(plugin._send_cookie_false())
-        self.assertEqual(plugin.delivered, [MessageChannel.QQ])
+        self.assertEqual(len(self.delivered), 1)
+        self.assertIn("cookie已失效", self.delivered[0]["title"])
         plugin.systemmessage.put.assert_not_called()
 
     def test_baseline_without_patch_does_not_send(self):
@@ -222,13 +240,16 @@ class PatchTest(unittest.TestCase):
 
     def test_failure_is_reported_not_swallowed(self):
         """发送异常不能假装成功：上游 send() 必须收到错误，而不是 None。"""
-        def boom(**_kwargs):
-            raise RuntimeError("QQ 通道炸了")
+        self.deliver_ok = False
+        self.deliver_detail = "QQ 通道炸了"
 
-        sender = self.helper.MySender("wechat", func=boom)
+        sender = self.helper.MySender("wechat", func=lambda **kw: None)
         result = sender.send("t", "c", None, force_send=True)
         self.assertIsNotNone(result)
+        # 上游 send() 会把各通道的具体错误吞掉，统一返回这句话；
+        # 具体原因在 _send_v2_wechat 里已经 logger.error 出去了。
         self.assertIn("发送失败", result)
+        self.assertEqual(self.delivered[-1]["title"], "t")
 
     def test_restore_brings_back_original(self):
         self.plugin._restore_patch()
@@ -238,6 +259,7 @@ class PatchTest(unittest.TestCase):
         sender = self.helper.MySender("wechat", func=lambda **kw: sent.append(kw))
         sender.send("t", "c", None, force_send=True)
         self.assertEqual(sent[0]["channel"], MessageChannel.Wechat)
+        self.assertEqual(self.delivered, [])
 
     def test_reapply_is_idempotent(self):
         """重载后再打一次补丁，不应把包装套自己身上。"""
@@ -245,8 +267,17 @@ class PatchTest(unittest.TestCase):
         sent = []
         sender = self.helper.MySender("wechat", func=lambda **kw: sent.append(kw))
         self.assertIsNone(sender.send("t", "c", None))
-        self.assertEqual(len(sent), 1)
-        self.assertEqual(sent[0]["channel"], MessageChannel.QQ)
+        # 再打一次补丁不应该把 QQ 投递套两遍
+        self.assertEqual(len(self.delivered), 1)
+
+    def test_image_goes_through_direct_channel(self):
+        """二维码这类带图消息也必须走直连，不能退回 post_message。"""
+        sent = []
+        sender = self.helper.MySender("wechat", func=lambda **kw: sent.append(kw))
+        self.assertIsNone(sender.send("企业微信登录二维码", None,
+                                      "https://work.weixin.qq.com/x.png"))
+        self.assertEqual(sent, [])
+        self.assertEqual(self.delivered[-1]["image"], "https://work.weixin.qq.com/x.png")
 
 
 if __name__ == "__main__":
