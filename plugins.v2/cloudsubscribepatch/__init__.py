@@ -55,6 +55,7 @@ import re
 import threading
 import time
 from datetime import datetime
+from urllib.parse import urlparse
 from typing import Any, Dict, List, Optional, Tuple
 
 import pytz
@@ -107,6 +108,8 @@ _FRAGILE_RANK = 1.9              # 落在「需解锁网盘(1)」与「PT(2)」�
 # 磁力/电驴：交给网盘的离线下载去拖，比 PT 稳（有源就能下完、不占下载器），
 # 但比直链慢（要等下载完成），所以单独占一档，排在需解锁网盘之后、PT 之前。
 _OFFLINE_TIER = 1.5
+#: 115 系分享域名（与上游 `search/types.py` 的 TYPE_HOSTS 对齐）。
+_SHARE_HOSTS_115 = ("115.com", "115cdn.com", "anxia.com")
 # 离线任务轮询：前 30 分钟每 2 分钟看一次，之后每 10 分钟，
 # 超过上限就放弃（默认 6 小时），免得一条死链占着中转目录不放。
 _OFFLINE_POLL_FAST_SECONDS = 2 * 60
@@ -207,7 +210,7 @@ class CloudSubscribePatch(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
     # 插件版本
-    plugin_version = "1.1.22"
+    plugin_version = "1.1.23"
     # 插件作者
     plugin_author = "Zlmetal"
     # 作者主页
@@ -1948,6 +1951,34 @@ class CloudSubscribePatch(_PluginBase):
                                     )
                                     continue
                                 resource = resolved
+                        url = str(resource.get("url") or "").strip()
+                        if url and not self._is_offline_link(url):
+                            # 解锁/领取回来的是网盘分享链接而不是磁力/电驴
+                            # （dian115 的「离线型分享」最爱这样），当场改走
+                            # 分享转存，别等下一轮巡检再碰一次同样的坑。
+                            logger.info(
+                                f"【网盘订阅智能下载补丁】{name} 第 {index + 1} 名拿到的是"
+                                f"网盘分享链接，改走转存：{best.get('title')}"
+                            )
+                            self._retag_resource(resource, url)
+                            self._trace(
+                                "offline_to_share", sid=sid, name=name[:30],
+                                title=str(best.get("title") or "")[:50],
+                                host=self._link_resource_type(url) or "unknown",
+                            )
+                            success, detail = self._transfer_and_confirm(
+                                cloud, sid, resource, name
+                            )
+                            if success:
+                                logger.info(
+                                    f"【网盘订阅智能下载补丁】{name} 已确认转存："
+                                    f"{best.get('title')}"
+                                )
+                                self._mark_released(key)
+                                self._notify_transfer(best, name, detail, instant)
+                                return
+                            failures.append(f"{best.get('title')}：{detail}")
+                            continue
                         # 磁力/电驴：不交给上游同步链，直接进 115 离线下载，
                         # 先落到本插件的中转目录，由本插件自己轮询、
                         # 下完搬到上游保存目录，再补一条 MP 下载历史。
@@ -2014,21 +2045,7 @@ class CloudSubscribePatch(_PluginBase):
                     # 分享转存走的是上游同步链，它自己会记订阅进度、判完成，
                     # 这里只补放行期，别重复写一遍进度
                     self._mark_released(key)
-                    if self._notify:
-                        self.post_message(
-                            mtype="订阅",
-                            title=("【智能下载】订阅新增，已有网盘资源，已直接转存"
-                                   if instant else "【智能下载】已选用网盘资源"),
-                            text=(
-                                f"{name}\n"
-                                f"资源：{best.get('title')}\n"
-                                f"来源：{best.get('source') or '网盘'}"
-                                f"（{best.get('tier_text') or ''}）\n"
-                                f"评分：{best.get('score')}\n"
-                                f"文件大小：{best.get('size_text') or '未知'}\n"
-                                f"状态：{detail or '已转存'}"
-                            ),
-                        )
+                    self._notify_transfer(best, name, detail, instant)
                     return
                 finally:
                     self._release_gate(gate_key)
@@ -2094,9 +2111,80 @@ class CloudSubscribePatch(_PluginBase):
             return True, message
         return False, message or "未转存任何文件"
 
+    def _notify_transfer(
+            self, best: Dict[str, Any], name: str, detail: str, instant: bool
+    ) -> None:
+        """转存成功后发通知（离线改走转存时也走这里，口径保持一致）。"""
+        if not self._notify:
+            return
+        self.post_message(
+            mtype="订阅",
+            title=("【智能下载】订阅新增，已有网盘资源，已直接转存"
+                   if instant else "【智能下载】已选用网盘资源"),
+            text=(
+                f"{name}\n"
+                f"资源：{best.get('title')}\n"
+                f"来源：{best.get('source') or '网盘'}"
+                f"（{best.get('tier_text') or ''}）\n"
+                f"评分：{best.get('score')}\n"
+                f"文件大小：{best.get('size_text') or '未知'}\n"
+                f"状态：{detail or '已转存'}"
+            ),
+        )
+
     # ------------------------------------------------------------------
     # 磁力/电驴离线下载
     # ------------------------------------------------------------------
+    @staticmethod
+    def _link_resource_type(url: str) -> str:
+        """按链接本身判断资源类型，判断不了就返回空串。
+
+        上游 `search/types.py` 也是这套判据（先 magnet、再 ed2k、再按域名
+        查 TYPE_HOSTS）。补丁这里自己算一遍，是为了不看渠道脸色：
+        dian115 会把「离线型分享」标成 magnet/ed2k，可解锁后真正吐出来的
+        往往是 `https://115.com/s/xxxx` 这种网盘分享链接——只信
+        `resource_type` 就会把分享链接当磁力丢进 115 离线下载，
+        被 `drive/p115/offline.py` 判「ED2K/Magnet 链接格式无效」直接失败。
+        """
+        raw = str(url or "").strip()
+        if not raw:
+            return ""
+        # 先问上游（`search/types.py` 那张域名表是它自己在维护的）
+        try:
+            from app.plugins.cloudsubscribe.search.types import (
+                resource_type_from_url,
+            )
+            detected = resource_type_from_url(raw)
+            if detected:
+                return str(detected)
+        except Exception:
+            pass
+        # 上游问不到（没装、版本旧、导入异常）再自己兜底
+        lowered = raw.lower()
+        if lowered.startswith("ed2k://"):
+            return "ed2k"
+        if lowered.startswith("magnet:?"):
+            return "magnet"
+        if lowered.endswith(".torrent"):
+            return "torrent"
+        try:
+            host = str(urlparse(raw).hostname or "").lower()
+        except ValueError:
+            return ""
+        for domain in _SHARE_HOSTS_115:
+            if host == domain or host.endswith(f".{domain}"):
+                return "115"
+        return ""
+
+    @classmethod
+    def _is_offline_link(cls, url: str) -> bool:
+        """这条链接能不能进 115 离线下载。
+
+        上游 `drive/p115/offline.py` 只认两种：`ed2k://` 开头的电驴链接，
+        和带 info_hash 的磁力链接。网盘分享、http(s) 直链一律不收。
+        """
+        return cls._link_resource_type(url) in {"ed2k", "magnet"}
+
     def _offline_download_service(self, cloud: Any) -> Optional[Any]:
         """取上游的 115 离线下载能力（`OfflineDownloadOperations`）。"""
         for holder in (getattr(cloud, "_sync_handler", None), cloud):
@@ -2185,6 +2273,11 @@ class CloudSubscribePatch(_PluginBase):
         url = str(resource.get("url") or "").strip()
         if not url:
             return False, "候选没有离线链接"
+        # 只有磁力/电驴/种子能进 115 离线下载。解锁后拿到的若其实是网盘分享
+        # 链接（115.com/s/…），说明该走分享转存，硬塞离线只会被
+        # `offline.py` 判「ED2K/Magnet 链接格式无效」，白烧一次接口调用。
+        if not self._is_offline_link(url):
+            return False, "拿到的是网盘分享链接，不是离线链接"
         title = str(best.get("title") or "").strip()
         staging = self._offline_staging_path or self._offline_upstream_path(cloud)
         try:
@@ -2702,10 +2795,29 @@ class CloudSubscribePatch(_PluginBase):
         resource["need_access"] = False
         resource["need_unlock"] = False
         resource["is_unlocked"] = True
+        # 解锁拿到的链接类型可能与候选声明的不一样：dian115 的「离线型分享」
+        # 标的是 magnet/ed2k，真解锁后吐出来的常是 115 分享页链接。
+        # 这里按链接本身重算一次类型，否则后面还会按老类型进离线下载分支，
+        # 撞上「ED2K/Magnet 链接格式无效」白丢一次提交。
+        self._retag_resource(resource, url)
         logger.info(
             f"【网盘订阅智能下载补丁】{name} 已{label}拿到链接：{best.get('title')}"
+            f"（{resource.get('resource_type') or '未知类型'}）"
         )
         return resource
+
+    @classmethod
+    def _retag_resource(cls, resource: Dict[str, Any], url: str) -> None:
+        """按真实链接改写资源类型与档位字段（拿链接之后必须做一次）。"""
+        detected = cls._link_resource_type(url)
+        if not detected:
+            return
+        declared = str(resource.get("resource_type") or "").strip().lower()
+        if detected == declared:
+            return
+        resource["resource_type"] = detected
+        # 档位缓存是搜索阶段按老类型算的，一起清掉，交给 `_candidate_tier` 重算
+        resource.pop("tier", None)
 
     def _resolve_deferred_resource(
             self, cloud: Any, best: Dict[str, Any], name: str

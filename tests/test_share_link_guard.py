@@ -1,0 +1,170 @@
+"""离线分支拿到网盘分享链接时的分流护栏。
+
+真机踩过的坑：dian115 的「离线型分享」标成 magnet/ed2k，免费领取后
+吐出的却是 `https://115.com/s/xxxx` 这种分享页链接；补丁照老类型把它
+丢进 `add_offline_download`，上游 `drive/p115/offline.py` 判
+「ED2K/Magnet 链接格式无效」，白烧一次接口、缺集还是补不上。
+
+运行：python3 -m unittest tests.test_share_link_guard -v
+"""
+
+import unittest
+from unittest.mock import MagicMock
+
+from tests.test_instant_search import csp, make_candidate
+
+SHARE_URL = "https://115.com/s/sw1abc?password=abcd"
+
+
+class LinkTypeTest(unittest.TestCase):
+    def test_ed2k_detected(self):
+        url = "ed2k://|file|x.mkv|1024|" + "B" * 32 + "|/"
+        self.assertEqual(csp.CloudSubscribePatch._link_resource_type(url), "ed2k")
+
+    def test_magnet_detected(self):
+        url = "magnet:?xt=urn:btih:" + "A" * 40
+        self.assertEqual(csp.CloudSubscribePatch._link_resource_type(url), "magnet")
+
+    def test_115_share_detected(self):
+        self.assertEqual(csp.CloudSubscribePatch._link_resource_type(SHARE_URL), "115")
+        self.assertEqual(
+            csp.CloudSubscribePatch._link_resource_type(
+                "https://115cdn.com/s/sw1abc?password=abcd"),
+            "115",
+        )
+
+    def test_unknown_host(self):
+        self.assertEqual(csp.CloudSubscribePatch._link_resource_type(
+            "https://example.com/a.mkv"), "")
+
+    def test_is_offline_link(self):
+        plugin = csp.CloudSubscribePatch
+        self.assertTrue(plugin._is_offline_link("magnet:?xt=urn:btih:" + "A" * 40))
+        self.assertTrue(plugin._is_offline_link(
+            "ed2k://|file|x.mkv|1024|" + "B" * 32 + "|/"))
+        self.assertFalse(plugin._is_offline_link(SHARE_URL))
+
+
+class RetagTest(unittest.TestCase):
+    def test_share_url_overrides_declared_magnet(self):
+        """候选声明是 magnet，解锁拿到 115 分享链接时必须改回 115。"""
+        plugin = csp.CloudSubscribePatch()
+        resource = {"url": SHARE_URL, "resource_type": "magnet", "tier": 1.5}
+        plugin._retag_resource(resource, SHARE_URL)
+        self.assertEqual(resource["resource_type"], "115")
+        self.assertNotIn("tier", resource, "档位缓存要清掉，交给 _candidate_tier 重算")
+        self.assertEqual(plugin._candidate_tier(resource), 0.0,
+                         "分享直链该落回 0 档，不再占离线档")
+
+    def test_unknown_link_keeps_original_type(self):
+        plugin = csp.CloudSubscribePatch()
+        resource = {"resource_type": "magnet"}
+        plugin._retag_resource(resource, "https://example.com/x")
+        self.assertEqual(resource["resource_type"], "magnet")
+
+    def test_unlock_retags_result(self):
+        """`_unlock_resource` 拿到分享链接就该当场改类型。"""
+        plugin = csp.CloudSubscribePatch()
+        plugin._trace = lambda *a, **k: None
+        handler = MagicMock()
+        handler.can_unlock.return_value = True
+        handler.unlock_resource.return_value = {"url": SHARE_URL}
+        cloud = MagicMock()
+        cloud._search_handler = handler
+        best = make_candidate("缺集 11", 85, tier=1.5,
+                              url="", episodes=[11])
+        best["resource"]["resource_type"] = "magnet"
+        best["need_unlock"] = True
+
+        result = plugin._unlock_resource(cloud, best, "测试剧", free=False)
+
+        self.assertIsNotNone(result)
+        self.assertEqual(result["resource_type"], "115")
+        self.assertEqual(result["url"], SHARE_URL)
+
+
+class SubmitOfflineGuardTest(unittest.TestCase):
+    def setUp(self):
+        self.plugin = csp.CloudSubscribePatch()
+        self.plugin._offline_tasks = {}
+        self.plugin._persist = lambda: None
+        self.offline = MagicMock()
+        self.offline.add_offline_download.return_value = True
+        self.cloud = MagicMock()
+        self.cloud._sync_handler._offline_download = self.offline
+
+    def test_share_link_rejected(self):
+        ok, detail = self.plugin._submit_offline(
+            self.cloud, 12, {}, make_candidate("缺集 11", 85),
+            {"url": SHARE_URL}, "测试剧",
+        )
+        self.assertFalse(ok)
+        self.assertIn("分享链接", detail)
+        self.offline.add_offline_download.assert_not_called()
+        self.assertEqual(self.plugin._offline_tasks, {})
+
+
+class OfflineBranchFallsBackToTransferTest(unittest.TestCase):
+    def setUp(self):
+        self.plugin = csp.CloudSubscribePatch()
+        self.plugin._enabled = True
+        self.plugin._notify = False
+        self.plugin._offline_enabled = True
+        self.plugin._windows = {"12": {"sid": 12, "name": "测试剧",
+                                       "expire_at": 9_999_999_999.0}}
+        self.plugin._released = {}
+        self.plugin._persist = lambda: None
+        self.plugin._trace = lambda *a, **k: None
+        self.plugin._acquire_gate = lambda _k: True
+        self.plugin._release_gate = lambda _k: None
+        self.plugin._share_transfer_service = lambda _c: None
+        self.plugin._upstream_handles_new_subscribes = lambda _c: False
+        self.plugin._submit_offline = MagicMock(return_value=(False, "不该走到这里"))
+        self.transferred = []
+        self.plugin._transfer_and_confirm = (
+            lambda cloud, sid, resource, name:
+            self.transferred.append(dict(resource)) or (True, "已转存 1 个文件")
+        )
+        self.cloud = MagicMock()
+
+    def _candidate(self):
+        item = make_candidate("缺集 11", 85, tier=1.5, url="", episodes=[11])
+        item["need_access"] = True
+        item["resource"]["resource_type"] = "magnet"
+        return item
+
+    def _claim(self, *_a, **_k):
+        resource = dict(self._candidate()["resource"])
+        resource.update(url=SHARE_URL, need_access=False, need_unlock=False,
+                        is_unlocked=True)
+        self.plugin._retag_resource(resource, SHARE_URL)
+        return resource
+
+    def test_share_link_from_claim_goes_to_transfer(self):
+        """离线分支领取到分享链接时，当场改走转存而不是丢给离线下载。"""
+        self.plugin._claim_free_resource = self._claim
+        self.plugin._submit_worker(
+            {"sid": 12, "name": "测试剧", "expire_at": 9_999_999_999.0},
+            self.cloud, [self._candidate()], "测试剧", 12,
+        )
+        self.plugin._submit_offline.assert_not_called()
+        self.assertEqual(len(self.transferred), 1)
+        self.assertEqual(self.transferred[0]["url"], SHARE_URL)
+        self.assertIn("12", self.plugin._released, "成功转存后必须记放行期")
+        self.assertEqual(self.plugin._windows, {}, "窗口该关掉")
+
+    def test_failed_transfer_keeps_window(self):
+        self.plugin._claim_free_resource = self._claim
+        self.plugin._transfer_and_confirm = (
+            lambda *a, **k: (False, "分享链接已失效"))
+        self.plugin._submit_worker(
+            {"sid": 12, "name": "测试剧", "expire_at": 9_999_999_999.0},
+            self.cloud, [self._candidate()], "测试剧", 12,
+        )
+        self.plugin._submit_offline.assert_not_called()
+        self.assertIn("12", self.plugin._windows, "没成就继续等，窗口不能关")
+        self.assertNotIn("12", self.plugin._released)
+
+
+if __name__ == "__main__":
+    unittest.main()
