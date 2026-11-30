@@ -1746,14 +1746,27 @@ class CloudSubscribePatch(_PluginBase):
         # 这类资源（dian115 的 ed2k、需积分的分享）往往正是唯一能补新集的，
         # 而 PT 那边这部片可能压根还没出后几集——等到期也只会空手回归 PT。
         # 只在「确知有缺集」且开关打开时提前提交，避免平时乱花积分。
+        # 已经有链接、只等丢进离线下载的磁力/电驴同理：PT 那边根本没有这几集，
+        # 干等到期毫无意义，拿到就直接提交。
+        ready_offline = (
+            self._offline_enabled
+            and self._is_offline_link(str((best.get("resource") or {}).get("url") or ""))
+        )
         if (
             self._auto_unlock_missing
             and improved
             and missing
-            and (best.get("need_unlock") or best.get("need_access"))
+            and (
+                best.get("need_unlock")
+                or best.get("need_access")
+                or ready_offline
+            )
         ):
             points = self._as_int(best.get("unlock_points"), 0)
-            how = f"解锁（{points} 积分）" if best.get("need_unlock") else "免费领取"
+            if ready_offline and not (best.get("need_unlock") or best.get("need_access")):
+                how = "离线下载"
+            else:
+                how = f"解锁（{points} 积分）" if best.get("need_unlock") else "免费领取"
             logger.info(
                 f"【网盘订阅智能下载补丁】{window.get('name')} 缺集 {missing} "
                 f"只能靠{how}补：{best.get('title')}，不等等待窗口，直接提交"

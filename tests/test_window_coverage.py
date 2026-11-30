@@ -229,3 +229,58 @@ class AutoUnlockMissingTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReadyOfflineAutoSubmitTest(unittest.TestCase):
+    """已有离线链接（磁力/电驴）且确实有缺集时，不等等待窗口，直接提交。"""
+
+    def setUp(self):
+        self.plugin = csp.CloudSubscribePatch()
+        self.plugin._enabled = True
+        self.plugin._notify = False
+        self.plugin._dry_run = False
+        self.plugin._instant_search = True
+        self.plugin._auto_unlock_missing = True
+        self.plugin._offline_enabled = True
+        self.plugin._submit_policy = "best_at_expiry"
+        self.plugin._share_budget = 5
+        self.plugin._share_checked = {}
+        self.plugin._windows = {}
+        self.plugin._released = {}
+        self.plugin._offline_tasks = {}
+        self.plugin._lock = __import__("threading").RLock()
+        self.plugin._persist = lambda: None
+        self.plugin._trace = lambda *a, **k: None
+        subscribe = MagicMock()
+        subscribe.state = "R"
+        self.plugin._get_subscribe = lambda _sid: subscribe
+        self.plugin._media_type = lambda _t: csp.MediaType.TV
+        self.plugin._instant_missing_episodes = lambda _c, _s: [11, 12]
+        self.plugin._verify_candidates = lambda _c, items: items
+        self.plugin._submit_best = MagicMock(return_value=True)
+        self.ed2k = ("ed2k://|file|缺集 11.mkv|100|"
+                     + "03E23E72BA6C6AFFFD16E102D47A100F" + "|/")
+
+    def _window(self):
+        return {"sid": 66, "name": "测试剧", "type": "电视剧", "season": 1,
+                "episodes": [11, 12], "start_at": 0.0,
+                "expire_at": 9_999_999_999.0, "searches": 0}
+
+    def test_ready_offline_submits_before_expiry(self):
+        candidate = make_candidate("缺集 11", 85, tier=1.5, url=self.ed2k)
+        self.plugin._search_cloud = lambda _c, _s, _w: [candidate]
+        self.plugin._scan_candidates(self._window(), MagicMock())
+        self.plugin._submit_best.assert_called_once()
+
+    def test_share_candidate_still_waits(self):
+        candidate = make_candidate("整季", 50, tier=0, url="https://115.com/s/x")
+        self.plugin._search_cloud = lambda _c, _s, _w: [candidate]
+        self.plugin._scan_candidates(self._window(), MagicMock())
+        self.plugin._submit_best.assert_not_called()
+
+    def test_switch_off_keeps_waiting(self):
+        self.plugin._auto_unlock_missing = False
+        candidate = make_candidate("缺集 11", 85, tier=1.5, url=self.ed2k)
+        self.plugin._search_cloud = lambda _c, _s, _w: [candidate]
+        self.plugin._scan_candidates(self._window(), MagicMock())
+        self.plugin._submit_best.assert_not_called()
