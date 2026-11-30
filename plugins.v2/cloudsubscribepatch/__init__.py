@@ -210,7 +210,7 @@ class CloudSubscribePatch(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
     # 插件版本
-    plugin_version = "1.1.32"
+    plugin_version = "1.1.33"
     # 插件作者
     plugin_author = "Zlmetal"
     # 作者主页
@@ -2606,6 +2606,10 @@ class CloudSubscribePatch(_PluginBase):
         """
         cloud_dir = self._offline_media_dir(cloud, record)
         if not cloud_dir:
+            logger.info(
+                "【网盘订阅智能下载补丁】算不出媒体库目录，跳过实盘判定"
+                f"（handler={bool(getattr(cloud, '_sync_handler', None))}）"
+            )
             return False
         handler = getattr(cloud, "_sync_handler", None)
         query = getattr(handler, "_cloud_query", None) if handler else None
