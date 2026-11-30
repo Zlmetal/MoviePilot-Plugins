@@ -210,7 +210,7 @@ class CloudSubscribePatch(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
     # 插件版本
-    plugin_version = "1.1.31"
+    plugin_version = "1.1.32"
     # 插件作者
     plugin_author = "Zlmetal"
     # 作者主页
@@ -325,10 +325,16 @@ class CloudSubscribePatch(_PluginBase):
                     item["file_name"] = self._offline_link_name(
                         str(item.get("url") or "")
                     )
-                if isinstance(item, dict) and not item.get("episode"):
-                    item["episode"] = self._episode_from_name(
+                if isinstance(item, dict):
+                    # 1.1.29 之前的老记录把窗口里那份缺集清单写进了 episode
+                    # （下完 E11 却记成 E12），只要文件名能认出集数就以文件名为准
+                    named = self._episode_from_name(
                         str(item.get("file_name") or item.get("title") or "")
                     )
+                    if named > 0:
+                        item["episode"] = named
+                    elif not item.get("episode"):
+                        item["episode"] = 0
         with self._lock:
             self._windows = dict(saved) if isinstance(saved, dict) else {}
             self._offline_tasks = (
@@ -2560,6 +2566,66 @@ class CloudSubscribePatch(_PluginBase):
         except Exception:
             return ""
 
+    def _offline_media_dir(
+            self, cloud: Any, record: Dict[str, Any]
+    ) -> str:
+        """算出这一集在网盘媒体库里应该落在哪个目录（用上游自己的规则）。"""
+        handler = getattr(cloud, "_sync_handler", None)
+        if not handler:
+            return ""
+        subscribe = self._get_subscribe(int(record.get("sid") or 0))
+        if not subscribe:
+            return ""
+        target = getattr(handler, "_platform_target", None)
+        if not callable(target):
+            return ""
+        try:
+            mediainfo = handler._subscribe_mediainfo(subscribe, MediaType.TV)
+            root = str(getattr(handler, "_CLOUD_MEDIA_ROOT", "/") or "/")
+            season = int(record.get("season") or getattr(subscribe, "season", 1) or 1)
+            episode = self._episode_from_name(
+                str(record.get("file_name") or record.get("title") or "")
+            ) or self._as_int(record.get("episode"), 0) or None
+            cloud_dir, _ = target(
+                root, subscribe, mediainfo,
+                str(record.get("file_name") or record.get("title") or ""),
+                season=season, episode=episode,
+            )
+        except Exception as error:
+            logger.debug(f"【网盘订阅智能下载补丁】算媒体库目录失败：{error}")
+            return ""
+        return str(cloud_dir or "")
+
+    def _offline_episode_on_disk(
+            self, cloud: Any, record: Dict[str, Any], episode: int
+    ) -> bool:
+        """媒体库那个目录里到底有没有这一集的文件。
+
+        比 Emby 的集数索引可靠：文件已经整理进去了，媒体服务器常常要过一阵
+        才扫到，光看索引会一直以为「还没入库」而无限重试。
+        """
+        cloud_dir = self._offline_media_dir(cloud, record)
+        if not cloud_dir:
+            return False
+        handler = getattr(cloud, "_sync_handler", None)
+        query = getattr(handler, "_cloud_query", None) if handler else None
+        if not query:
+            return False
+        try:
+            files = query.list_files_recursive(cloud_dir, max_depth=2) or []
+        except Exception as error:
+            logger.debug(f"【网盘订阅智能下载补丁】列媒体库目录失败：{error}")
+            return False
+        for item in files:
+            name = str(getattr(item, "name", "") or "")
+            if self._episode_from_name(name) == episode:
+                logger.info(
+                    f"【网盘订阅智能下载补丁】媒体库目录里已有第 {episode} 集：{name}"
+                    f"（{cloud_dir}），媒体服务器还没扫到，按入库处理"
+                )
+                return True
+        return False
+
     def _offline_episode_in_library(
             self, cloud: Any, record: Dict[str, Any]
     ) -> bool:
@@ -2568,7 +2634,9 @@ class CloudSubscribePatch(_PluginBase):
         文件被 MoviePilot 整理入库后就不在中转目录、也不在上游保存目录了，
         旧逻辑只认这两个地方，于是一直报「还没有视频文件」永不收尾。
         """
-        episode = self._as_int(record.get("episode"), 0)
+        episode = self._episode_from_name(
+            str(record.get("file_name") or record.get("title") or "")
+        ) or self._as_int(record.get("episode"), 0)
         if episode <= 0:
             episodes = record.get("episodes")
             if isinstance(episodes, (list, tuple)) and len(episodes) == 1:
@@ -2589,6 +2657,9 @@ class CloudSubscribePatch(_PluginBase):
             logger.debug(f"【网盘订阅智能下载补丁】查媒体库集数失败：{error}")
             return False
         known = {int(e) for e in library if str(e).isdigit()}
+        if episode not in known and self._offline_episode_on_disk(
+                cloud, record, episode):
+            return True
         logger.info(
             f"【网盘订阅智能下载补丁】查媒体库：第 {episode} 集"
             f"{'在' if episode in known else '不在'}库里（库里共 {len(known)} 集：{sorted(known)[:20]}）"

@@ -377,3 +377,46 @@ class OfflineLibraryFallbackTest(unittest.TestCase):
             self.cloud, record, {"completed": True})
         self.assertFalse(moved)
         self.assertIn("还没有视频文件", detail)
+
+
+class OfflineMediaDirFallbackTest(unittest.TestCase):
+    """媒体服务器还没扫到，但文件已经在网盘媒体库目录里，也要按入库处理。"""
+
+    def setUp(self):
+        self.plugin = csp.CloudSubscribePatch()
+        self.plugin._offline_tasks = {}
+        self.plugin._lock = __import__("threading").RLock()
+        self.plugin._persist = lambda: None
+        self.plugin._get_subscribe = lambda sid: MagicMock(name="sub", season=1)
+        self.cloud = MagicMock()
+        handler = self.cloud._sync_handler
+        handler._subscribe_mediainfo = MagicMock(return_value=MagicMock())
+        handler._CLOUD_MEDIA_ROOT = "/新影视库"
+        handler._platform_target = MagicMock(
+            return_value=("/新影视库/电视剧/综艺/后会友期 (2026)/Season 1", "x.mp4")
+        )
+        self.cloud._library_episodes = MagicMock(return_value=[1, 2, 3])
+
+    def test_episode_on_disk_counts_done(self):
+        item = MagicMock()
+        item.name = "后会友期.2026.S01E11.1080p.mp4"
+        self.cloud._sync_handler._cloud_query.list_files_recursive.return_value = [item]
+        record = {"sid": 66, "file_name": "后会友期 (2026) - S01E11.mp4",
+                  "episode": 11, "season": 1, "title": "后会友期 S01E11"}
+        self.assertTrue(self.plugin._offline_episode_in_library(self.cloud, record))
+
+    def test_other_episode_on_disk_not_counted(self):
+        item = MagicMock()
+        item.name = "后会友期.2026.S01E10.1080p.mp4"
+        self.cloud._sync_handler._cloud_query.list_files_recursive.return_value = [item]
+        record = {"sid": 66, "file_name": "后会友期 (2026) - S01E12.mp4",
+                  "episode": 12, "season": 1, "title": "后会友期 S01E12"}
+        self.assertFalse(self.plugin._offline_episode_in_library(self.cloud, record))
+
+    def test_episode_name_beats_stale_record(self):
+        """老记录把 episode 记成窗口缺集，文件名能认出集数时以文件名为准。"""
+        record = {"sid": 66, "file_name": "后会友期 (2026) - S01E11.mp4",
+                  "episode": 12, "season": 1, "title": "后会友期 S01E11"}
+        self.assertEqual(
+            self.plugin._episode_from_name(str(record["file_name"])), 11
+        )
