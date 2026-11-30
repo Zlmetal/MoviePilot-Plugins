@@ -210,7 +210,7 @@ class CloudSubscribePatch(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
     # 插件版本
-    plugin_version = "1.1.30"
+    plugin_version = "1.1.31"
     # 插件作者
     plugin_author = "Zlmetal"
     # 作者主页
@@ -2588,7 +2588,12 @@ class CloudSubscribePatch(_PluginBase):
         except Exception as error:
             logger.debug(f"【网盘订阅智能下载补丁】查媒体库集数失败：{error}")
             return False
-        return episode in {int(e) for e in library if str(e).isdigit()}
+        known = {int(e) for e in library if str(e).isdigit()}
+        logger.info(
+            f"【网盘订阅智能下载补丁】查媒体库：第 {episode} 集"
+            f"{'在' if episode in known else '不在'}库里（库里共 {len(known)} 集：{sorted(known)[:20]}）"
+        )
+        return episode in known
 
     def _offline_upstream_has(
             self, query: Any, record: Dict[str, Any], upstream: str
