@@ -210,7 +210,7 @@ class CloudSubscribePatch(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
     # 插件版本
-    plugin_version = "1.1.28"
+    plugin_version = "1.1.29"
     # 插件作者
     plugin_author = "Zlmetal"
     # 作者主页
@@ -324,6 +324,10 @@ class CloudSubscribePatch(_PluginBase):
                 if isinstance(item, dict) and not item.get("file_name"):
                     item["file_name"] = self._offline_link_name(
                         str(item.get("url") or "")
+                    )
+                if isinstance(item, dict) and not item.get("episode"):
+                    item["episode"] = self._episode_from_name(
+                        str(item.get("file_name") or item.get("title") or "")
                     )
         with self._lock:
             self._windows = dict(saved) if isinstance(saved, dict) else {}
@@ -2360,6 +2364,8 @@ class CloudSubscribePatch(_PluginBase):
         now = time.time()
         with self._lock:
             for link in accepted:
+                link_name = self._offline_link_name(link)
+                link_episode = self._episode_from_name(link_name)
                 digest = (
                     self._offline_hash(link)
                     or hashlib.md5(link.encode("utf-8")).hexdigest().upper()
@@ -2371,12 +2377,16 @@ class CloudSubscribePatch(_PluginBase):
                     "name": name,
                     "title": title,
                     "url": link,
-                    "file_name": self._offline_link_name(link),
+                    "file_name": link_name,
+                    "episode": link_episode,
                     "hash": digest,
                     "staging": staging,
                     "upstream": upstream,
                     "season": window.get("season"),
-                    "episodes": list(window.get("episodes") or []),
+                    "episodes": (
+                        [link_episode] if link_episode
+                        else list(window.get("episodes") or [])
+                    ),
                     "media_type": str(window.get("type") or ""),
                     "submitted_at": now,
                     "next_check_at": now + _OFFLINE_POLL_FAST_SECONDS,
@@ -2573,6 +2583,27 @@ class CloudSubscribePatch(_PluginBase):
             if lowered == own_lower or lowered.rsplit(".", 1)[0] == own_stem:
                 return name
         return ""
+
+    @staticmethod
+    def _episode_from_name(name: str) -> int:
+        """从文件名里认集数：S01E11 / E11 / 第11集 / EP11 都认。"""
+        raw = str(name or "")
+        if not raw:
+            return 0
+        for pattern in (
+            r"[Ss]\d{1,2}[Ee](\d{1,4})",
+            r"[Ee][Pp]?(\d{1,4})",
+            r"第\s*(\d{1,4})\s*[集话話]",
+        ):
+            match = re.search(pattern, raw)
+            if match:
+                try:
+                    value = int(match.group(1))
+                except (TypeError, ValueError):
+                    continue
+                if value > 0:
+                    return value
+        return 0
 
     def _offline_claimed(self, record: Dict[str, Any], file_name: str) -> bool:
         """别的离线任务已经认领过这个文件没。

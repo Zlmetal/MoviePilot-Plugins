@@ -319,3 +319,20 @@ class OfflineFileOwnershipTest(unittest.TestCase):
         ]
         videos = [i for i in videos if not plugin._offline_claimed(record, i.name)]
         self.assertEqual([i.name for i in videos], ["后会友期 S01E12.mkv"])
+
+
+class EpisodeFromNameTest(unittest.TestCase):
+    def test_patterns(self):
+        P = csp.CloudSubscribePatch
+        cases = {
+            "后会友期 (2026) - S01E11 - 1080P.WEB-DL.mp4": 11,
+            "后会友期.S01E12.mkv": 12,
+            "第13集.mp4": 13,
+            "EP14.mkv": 14,
+            "E15.mp4": 15,
+            "S01E16": 16,
+            "后会友期.mp4": 0,
+            "": 0,
+        }
+        for name, expected in cases.items():
+            self.assertEqual(P._episode_from_name(name), expected, name)
