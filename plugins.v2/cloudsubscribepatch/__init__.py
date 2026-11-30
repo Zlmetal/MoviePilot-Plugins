@@ -207,7 +207,7 @@ class CloudSubscribePatch(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
     # 插件版本
-    plugin_version = "1.1.21"
+    plugin_version = "1.1.22"
     # 插件作者
     plugin_author = "Zlmetal"
     # 作者主页
@@ -232,6 +232,9 @@ class CloudSubscribePatch(_PluginBase):
     _dry_run: bool = False
     _prefer_stable_links: bool = True
     _instant_search: bool = True
+    # 缺集自动解锁：网盘里能补上缺集的只有需积分解锁的资源时，
+    # 窗口内直接花一次积分解锁＋转存，不必傻等 PT 首发（PT 往往没有新集）
+    _auto_unlock_missing: bool = True
     # 批量订阅闸：同一时刻最多几条即时转存在跑，两条之间隔几秒
     _instant_max_concurrent: int = 1
     _instant_gate_interval: int = 20
@@ -291,6 +294,7 @@ class CloudSubscribePatch(_PluginBase):
         )
         self._prefer_stable_links = bool(config.get("prefer_stable_links", True))
         self._instant_search = bool(config.get("instant_search", True))
+        self._auto_unlock_missing = bool(config.get("auto_unlock_missing", True))
         # 重载插件时把闸复位，别把上一轮的停止标记留着
         self._gate_stopped = False
         self._gate_holders.clear()
@@ -634,6 +638,28 @@ class CloudSubscribePatch(_PluginBase):
                                 "props": {"cols": 12},
                                 "content": [
                                     {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "auto_unlock_missing",
+                                            "label": "缺集资源可解锁时立刻拿下",
+                                            "hint": "剧集还有缺集、而网盘里能补上这些缺集的只有需解锁/需领取的资源时，"
+                                                    "不等满等待窗口，找到就直接解锁并转存（仍受上面的积分上限约束）。"
+                                                    "PT 常常压根没有新集，干等到期只会空手回归。",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12},
+                                "content": [
+                                    {
                                         "component": "VAlert",
                                         "props": {
                                             "type": "info",
@@ -777,6 +803,7 @@ class CloudSubscribePatch(_PluginBase):
             "max_unlock_points": 0,
             "prefer_stable_links": True,
             "instant_search": True,
+            "auto_unlock_missing": True,
             "instant_max_concurrent": 1,
             "instant_gate_interval": 20,
             "offline_enabled": True,
@@ -1627,12 +1654,75 @@ class CloudSubscribePatch(_PluginBase):
                 f"【网盘订阅智能下载补丁】{window.get('name')} 候选分享链接均已失效，本次不更新候选"
             )
             return
+        # 剧集：先算「当前还缺哪几集」，再做覆盖过滤。
+        # 不这么做的话，能补缺集的往往是需解锁的磁力/电驴（层级 1.5），
+        # 而只到 E10 的整季分享层级 0、评分又高，永远排第一——结果是
+        # 窗口里每轮都选中那个补不上缺集的分享，等到期放行 PT，缺集一直缺。
+        missing: Optional[List[int]] = None
+        if self._media_type(window.get("type")) == MediaType.TV:
+            try:
+                missing = self._instant_missing_episodes(cloud, subscribe)
+            except Exception as error:
+                logger.debug(
+                    f"【网盘订阅智能下载补丁】{window.get('name')} 算缺集失败，"
+                    f"退回开窗时的集数：{error}"
+                )
+                missing = [
+                    int(item) for item in (window.get("episodes") or [])
+                    if str(item).isdigit() and int(item) > 0
+                ]
+            if missing is not None and not missing:
+                # 库里/进度里已经齐了，没必要继续拦 PT
+                logger.info(
+                    f"【网盘订阅智能下载补丁】{window.get('name')} "
+                    f"已无缺集，关闭等待窗口并放行 PT"
+                )
+                self._mark_released(str(window.get("sid")))
+                return
+            if missing:
+                before = len(alive)
+                alive = self._order_by_episode_coverage(
+                    alive, int(window.get("season") or 1), missing
+                )
+                self._trace(
+                    "window_coverage", sid=int(window.get("sid") or 0),
+                    missing=missing, kept=len(alive), total=before,
+                )
+                if not alive:
+                    logger.info(
+                        f"【网盘订阅智能下载补丁】{window.get('name')} "
+                        f"本轮候选都不覆盖当前缺集 {missing}，"
+                        f"先清掉旧候选继续等（别拿不覆盖的分享白转一遍）"
+                    )
+                    window["best"] = None
+                    window["ranked"] = []
+                    window["missing"] = list(missing)
+                    window["searches"] = int(window.get("searches") or 0) + 1
+                    with self._lock:
+                        self._windows[str(window.get("sid"))] = window
+                        self._persist()
+                    return
+            window["missing"] = list(missing or [])
+
         best = alive[0]
         old = window.get("best") or {}
         old_dead = self._is_best_dead(cloud, old)
+        # 覆盖过滤后旧候选可能压根不在存活列表里（典型：只到 E10 的整季分享
+        # 补不上 E11/E12）。这时只比排序键会把层级更低的旧候选当成「更优」，
+        # 于是每轮都判 improved=False，真正的缺集资源永远没机会上位。
+        old_alive = True
+        if old:
+            old_title = str(old.get("title") or "")
+            old_url = str((old.get("resource") or {}).get("url") or "")
+            old_alive = any(
+                str(item.get("title") or "") == old_title
+                and str((item.get("resource") or {}).get("url") or "") == old_url
+                for item in alive
+            )
         improved = (
             old_dead
             or not old
+            or not old_alive
             or self._candidate_sort_key(best) < self._candidate_sort_key(old)
         )
         if improved:
@@ -1648,6 +1738,32 @@ class CloudSubscribePatch(_PluginBase):
         with self._lock:
             self._windows[str(window.get("sid"))] = window
             self._persist()
+
+        # 缺集只能靠「解锁/领取」才拿得到链接时，别傻等满等待窗口：
+        # 这类资源（dian115 的 ed2k、需积分的分享）往往正是唯一能补新集的，
+        # 而 PT 那边这部片可能压根还没出后几集——等到期也只会空手回归 PT。
+        # 只在「确知有缺集」且开关打开时提前提交，避免平时乱花积分。
+        if (
+            self._auto_unlock_missing
+            and improved
+            and missing
+            and (best.get("need_unlock") or best.get("need_access"))
+        ):
+            points = self._as_int(best.get("unlock_points"), 0)
+            how = f"解锁（{points} 积分）" if best.get("need_unlock") else "免费领取"
+            logger.info(
+                f"【网盘订阅智能下载补丁】{window.get('name')} 缺集 {missing} "
+                f"只能靠{how}补：{best.get('title')}，不等等待窗口，直接提交"
+            )
+            self._trace(
+                "auto_unlock_missing", sid=int(window.get("sid") or 0),
+                missing=list(missing), points=points,
+                need_unlock=bool(best.get("need_unlock")),
+                need_access=bool(best.get("need_access")),
+                title=best.get("title"),
+            )
+            self._submit_best(window, cloud)
+            return
 
         if self._submit_policy == "immediate" and improved:
             self._submit_best(window, cloud)
