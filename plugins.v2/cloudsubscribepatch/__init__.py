@@ -52,6 +52,7 @@ pansou 这类聚合源给的都是别人的第三方分享，等待期内经常�
 import base64
 import hashlib
 import re
+import sys
 import threading
 import time
 from datetime import datetime
@@ -110,6 +111,17 @@ _FRAGILE_RANK = 1.9              # 落在「需解锁网盘(1)」与「PT(2)」�
 _OFFLINE_TIER = 1.5
 #: 115 系分享域名（与上游 `search/types.py` 的 TYPE_HOSTS 对齐）。
 _SHARE_HOSTS_115 = ("115.com", "115cdn.com", "anxia.com")
+# 上游算网盘季目录时用 DirectoryHelper().get_dir() 挑「媒体库目录配置」，
+# 而 MP 是按 priority 顺序返回第一条匹配项。配置里若排在前面的是一条本地下载目录
+# （library_category_folder=False、library_type_folder=False），上游就会把
+# 「电视剧/综艺」这类二级分类层丢掉，季目录算成 /库根/<剧名 (年) {tmdbid=…}/Season 1，
+# 于是每轮扫 0 集、把订阅进度清空。这里记下上游原始方法，按需换成
+# 「挑一条真正带分类开关的目录配置」。
+# 记下「真正带分类开关」的那条目录配置，等 get_dir 返回缺开关的结果时补上
+_DW_MEDIA_DIR_PATCH_FLAG = "__csp_media_dir_patched__"
+_MEDIA_DIR_CATEGORY_CONF: Any = None
+_ORIGINAL_GET_DIR: Any = None
+_GET_DIR_PATCHED: bool = False
 # 离线任务轮询：前 30 分钟每 2 分钟看一次，之后每 10 分钟，
 # 超过上限就放弃（默认 6 小时），免得一条死链占着中转目录不放。
 _OFFLINE_POLL_FAST_SECONDS = 2 * 60
@@ -197,6 +209,49 @@ def _extract_tags(title: str) -> List[str]:
     return _local_tags(title)
 
 
+def _called_from_cloudsubscribe(max_depth: int = 30) -> bool:
+    """当前调用栈里是否有上游网盘订阅助手的代码。"""
+    try:
+        frame = sys._getframe(1)
+    except Exception:  # noqa: BLE001
+        return False
+    depth = 0
+    while frame is not None and depth < max_depth:
+        name = str(frame.f_code.co_filename or "").replace("\\", "/")
+        if "/plugins/cloudsubscribe/" in name and "cloudsubscribepatch" not in name:
+            return True
+        frame = frame.f_back
+        depth += 1
+    return False
+
+
+def _with_category_folders(conf: Any) -> Any:
+    """给「没有分类开关」的目录配置补上分类层。
+
+    上游会把返回结果的 library_path 改写成网盘媒体库根目录，但分类开关
+    仍是那条本地目录的 False，于是「电视剧/综艺」两层被吞掉。这里换一条
+    开了分类、根路径对得上的配置，只交出两个开关，其余字段保持原样。
+    """
+    if conf is None:
+        return conf
+    try:
+        if getattr(conf, "library_category_folder", False):
+            return conf
+        target = _MEDIA_DIR_CATEGORY_CONF
+        if target is None or not getattr(target, "library_category_folder", False):
+            return conf
+        return conf.model_copy(
+            update={
+                "library_type_folder": bool(
+                    getattr(target, "library_type_folder", False)
+                ),
+                "library_category_folder": True,
+            }
+        )
+    except Exception:  # noqa: BLE001
+        return conf
+
+
 class CloudSubscribePatch(_PluginBase):
     """网盘订阅助手 · 智能下载策略补丁。"""
 
@@ -210,7 +265,7 @@ class CloudSubscribePatch(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
     # 插件版本
-    plugin_version = "1.1.41"
+    plugin_version = "1.1.42"
     # 插件作者
     plugin_author = "Zlmetal"
     # 作者主页
@@ -245,6 +300,8 @@ class CloudSubscribePatch(_PluginBase):
     # 磁力/电驴离线：离线任务先落到自建中转目录，下完再由本插件搬到上游保存目录
     _offline_enabled: bool = True
     _offline_staging_path: str = ""
+    # 修正上游挑媒体库目录的方式：排在前面的本地目录会把分类层弄丢
+    _fix_media_dir: bool = True
 
     def __init__(self):
         super().__init__()
@@ -310,6 +367,7 @@ class CloudSubscribePatch(_PluginBase):
         self._instant_gate_interval = max(
             0, min(600, self._as_int(config.get("instant_gate_interval"), 20))
         )
+        self._fix_media_dir = bool(config.get("fix_media_dir", True))
         self._offline_enabled = bool(config.get("offline_enabled", True))
         self._offline_staging_path = str(
             config.get("offline_staging_path") or ""
@@ -366,6 +424,15 @@ class CloudSubscribePatch(_PluginBase):
         else:
             logger.info("【网盘订阅智能下载补丁】未启用")
 
+        # 媒体库目录修正：开就挂上，关就还原（重载插件时也要能摘掉）
+        if self._fix_media_dir:
+            try:
+                self._apply_media_dir_patch(self._cloud_plugin())
+            except Exception as error:  # noqa: BLE001
+                logger.debug(f"【网盘订阅智能下载补丁】挂目录修正失败：{error}")
+        else:
+            self._restore_media_dir_patch()
+
     def get_state(self) -> bool:
         return bool(self._enabled)
 
@@ -375,6 +442,8 @@ class CloudSubscribePatch(_PluginBase):
         with self._gate_condition:
             self._gate_stopped = True
             self._gate_condition.notify_all()
+        # 插件停用就摘掉目录补丁，别把改动留给别的插件
+        self._restore_media_dir_patch()
         logger.debug("【网盘订阅智能下载补丁】服务停止")
 
     # ------------------------------------------------------------------
@@ -679,6 +748,18 @@ class CloudSubscribePatch(_PluginBase):
                                                     "历史把缺的集补回去（只补不退）。",
                                             "persistent-hint": True,
                                         },
+                                    },
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "fix_media_dir",
+                                            "label": "修正媒体库目录选择",
+                                            "hint": "目录配置里排在前面的本地下载目录会把「电视剧/综艺」这层分类"
+                                                    "开关带成关闭，网盘订阅助手就按没有分类层的路径去找季目录，"
+                                                    "永远扫不到文件、还会把订阅进度清空。开启后只在本插件进程里"
+                                                    "纠正这个选择，不改你的目录配置。",
+                                            "persistent-hint": True,
+                                        },
                                     }
                                 ],
                             },
@@ -837,6 +918,7 @@ class CloudSubscribePatch(_PluginBase):
             "instant_search": True,
             "auto_unlock_missing": True,
             "reconcile_notes": True,
+            "fix_media_dir": True,
             "instant_max_concurrent": 1,
             "instant_gate_interval": 20,
             "offline_enabled": True,
@@ -1092,6 +1174,19 @@ class CloudSubscribePatch(_PluginBase):
                 "media_root": str(getattr(handler, "_CLOUD_MEDIA_ROOT", "") or ""),
                 "transfer_path": str(getattr(handler, "_cloud_transfer_path", "") or ""),
                 "subscribes": rows,
+                "fix_media_dir": {
+                    "enabled": bool(self._fix_media_dir),
+                    "patched": bool(_GET_DIR_PATCHED),
+                    "category_conf": (
+                        {
+                            "name": getattr(_MEDIA_DIR_CATEGORY_CONF, "name", None),
+                            "library_path": getattr(_MEDIA_DIR_CATEGORY_CONF, "library_path", None),
+                            "library_type_folder": getattr(_MEDIA_DIR_CATEGORY_CONF, "library_type_folder", None),
+                            "library_category_folder": getattr(_MEDIA_DIR_CATEGORY_CONF, "library_category_folder", None),
+                        }
+                        if _MEDIA_DIR_CATEGORY_CONF is not None else None
+                    ),
+                },
             },
         }
 
@@ -1771,6 +1866,12 @@ class CloudSubscribePatch(_PluginBase):
         if not self._enabled:
             return
         cloud = self._cloud_plugin()
+        if self._fix_media_dir and cloud:
+            # 老周随时可能改目录配置，每轮刷新一次「带分类开关」的那条记录
+            try:
+                self._apply_media_dir_patch(cloud)
+            except Exception as error:  # noqa: BLE001
+                logger.debug(f"【网盘订阅智能下载补丁】刷新目录修正失败：{error}")
         with self._lock:
             keys = list(self._windows.keys())
             has_offline = bool(self._offline_tasks)
@@ -3876,6 +3977,92 @@ class CloudSubscribePatch(_PluginBase):
     # ------------------------------------------------------------------
     # 工具
     # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # 媒体库目录修正
+    #
+    # 上游算网盘季目录要经过 DirectoryHelper().get_dir()，而这个方法按配
+    # 置顺序返回「第一条匹配的目录」。配置里排在前面的往往是一条本地下载
+    # 目录（library_type_folder=False、library_category_folder=False），
+    # 于是上游把 library_path 改成媒体库根之后，分类层（电视剧/综艺）就
+    # 丢了，季目录算成 /新影视库/<剧名 (年) {tmdbid=…}/Season 1 —— 与实际
+    # 媒体库路径对不上，每轮扫 0 集，订阅进度还会被清空。
+    #
+    # 这里不改老周的目录配置（那是全局的，会影响下载整理），只在本插件
+    # 进程里给 get_dir 包一层：拿到结果后，若它没有分类开关，就按「媒体库
+    # 根路径对得上、且开了分类」的那条配置把两个开关补上。
+    # ------------------------------------------------------------------
+    def _media_dir_category_conf(self, cloud: Any = None) -> Optional[Any]:
+        """找一条真正开了分类层、且根路径对得上媒体库的目录配置。"""
+        try:
+            from app.helper.directory import DirectoryHelper
+            dirs = DirectoryHelper().get_dirs() or []
+        except Exception as error:  # noqa: BLE001
+            logger.debug(f"【网盘订阅智能下载补丁】读取目录配置失败：{error}")
+            return None
+        usable = [d for d in dirs if str(getattr(d, "library_path", "") or "")]
+        if not usable:
+            return None
+        root = ""
+        handler = getattr(cloud, "_sync_handler", None) if cloud else None
+        if handler is not None:
+            root = str(getattr(handler, "_CLOUD_MEDIA_ROOT", "") or "")
+        root = root.rstrip("/")
+        if root:
+            exact = [
+                d for d in usable
+                if str(d.library_path).rstrip("/") == root
+            ]
+            if exact:
+                usable = exact
+        for conf in usable:
+            if getattr(conf, "library_category_folder", False):
+                return conf
+        return usable[0] if root else None
+
+    def _apply_media_dir_patch(self, cloud: Any = None) -> None:
+        """给 DirectoryHelper.get_dir 打运行时补丁（重复调用只刷新配置）。"""
+        global _MEDIA_DIR_CATEGORY_CONF, _ORIGINAL_GET_DIR, _GET_DIR_PATCHED
+        _MEDIA_DIR_CATEGORY_CONF = self._media_dir_category_conf(cloud)
+        if _GET_DIR_PATCHED:
+            return
+        try:
+            from app.helper.directory import DirectoryHelper
+        except Exception as error:  # noqa: BLE001
+            logger.debug(f"【网盘订阅智能下载补丁】导入目录助手失败，跳过目录修正：{error}")
+            return
+
+        original = DirectoryHelper.get_dir
+
+        def patched_get_dir(helper_self, *args, **kwargs):  # noqa: ANN001
+            conf = original(helper_self, *args, **kwargs)
+            # 只在「网盘订阅助手」自己的调用链上生效，别影响别的插件整理
+            if not _called_from_cloudsubscribe():
+                return conf
+            return _with_category_folders(conf)
+
+        try:
+            setattr(patched_get_dir, _DW_MEDIA_DIR_PATCH_FLAG, True)
+        except Exception:  # noqa: BLE001
+            pass
+        DirectoryHelper.get_dir = patched_get_dir
+        _ORIGINAL_GET_DIR = original
+        _GET_DIR_PATCHED = True
+        logger.info("【网盘订阅智能下载补丁】已修正媒体库目录选择（补回分类层）")
+
+    def _restore_media_dir_patch(self) -> None:
+        """还原 get_dir 原始实现。"""
+        global _MEDIA_DIR_CATEGORY_CONF, _ORIGINAL_GET_DIR, _GET_DIR_PATCHED
+        if not _GET_DIR_PATCHED or _ORIGINAL_GET_DIR is None:
+            return
+        try:
+            from app.helper.directory import DirectoryHelper
+            DirectoryHelper.get_dir = _ORIGINAL_GET_DIR
+        except Exception as error:  # noqa: BLE001
+            logger.debug(f"【网盘订阅智能下载补丁】还原目录助手失败：{error}")
+        _ORIGINAL_GET_DIR = None
+        _GET_DIR_PATCHED = False
+        _MEDIA_DIR_CATEGORY_CONF = None
+
     def _cloud_plugin(self) -> Optional[Any]:
         """取「网盘订阅助手」插件实例。"""
         plugin = PluginManager()._running_plugins.get("CloudSubscribe")
