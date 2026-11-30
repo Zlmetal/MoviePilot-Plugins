@@ -218,3 +218,57 @@ class OfflineLinkNotCheckedTest(unittest.TestCase):
         )
         self.service.check_share_status.assert_not_called()
         self.plugin._submit_offline.assert_called_once()
+
+
+class MultiOfflineLinksTest(unittest.TestCase):
+    """一条候选带一串 ed2k（dian115 离线型分享）要逐条提交，不能整块塞。"""
+
+    ED2K_A = ("ed2k://|file|后会友期 S01E11.mkv|1351800998|"
+              + "03E23E72BA6C6AFFFD16E102D47A100F" + "|/")
+    ED2K_B = ("ed2k://|file|后会友期 S01E12.mkv|1075366006|"
+              + "381219A9BFFB86C8188A58DC125ABF98" + "|/")
+
+    def setUp(self):
+        self.plugin = csp.CloudSubscribePatch()
+        self.plugin._offline_staging_path = "/离线中转"
+        self.plugin._offline_tasks = {}
+        self.plugin._lock = __import__("threading").RLock()
+        self.plugin._persist = lambda: None
+        self.service = MagicMock()
+        self.service.add_offline_download.return_value = True
+        self.cloud = MagicMock()
+        self.cloud._sync_handler._offline_download = self.service
+        self.window = {"sid": 9, "name": "测试剧", "season": 1,
+                       "episodes": [11, 12], "type": "电视剧"}
+
+    def test_split_links(self):
+        blob = self.ED2K_A + "\n" + self.ED2K_B + "\n"
+        self.assertEqual(
+            csp.CloudSubscribePatch._split_offline_links(blob),
+            [self.ED2K_A, self.ED2K_B],
+        )
+        self.assertEqual(csp.CloudSubscribePatch._split_offline_links(""), [])
+        self.assertEqual(
+            csp.CloudSubscribePatch._split_offline_links("https://115.com/s/x"), [])
+
+    def test_each_link_submitted_separately(self):
+        blob = self.ED2K_A + "\n" + self.ED2K_B
+        ok, detail = self.plugin._submit_offline(
+            self.cloud, 9, self.window,
+            {"title": "后会友期 S01"}, {"url": blob}, "测试剧",
+        )
+        self.assertTrue(ok, detail)
+        assert self.service.add_offline_download.call_count == 2
+        calls = [c.args[0] for c in self.service.add_offline_download.call_args_list]
+        self.assertEqual(calls, [self.ED2K_A, self.ED2K_B])
+        assert len(self.plugin._offline_tasks) == 2
+        assert "2 条" in detail
+
+    def test_partial_accept_reports(self):
+        self.service.add_offline_download.side_effect = [True, False]
+        ok, _ = self.plugin._submit_offline(
+            self.cloud, 9, self.window, {"title": "x"},
+            {"url": self.ED2K_A + "\n" + self.ED2K_B}, "测试剧",
+        )
+        self.assertTrue(ok)
+        assert len(self.plugin._offline_tasks) == 1

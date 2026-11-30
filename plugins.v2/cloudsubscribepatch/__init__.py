@@ -210,7 +210,7 @@ class CloudSubscribePatch(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
     # 插件版本
-    plugin_version = "1.1.24"
+    plugin_version = "1.1.25"
     # 插件作者
     plugin_author = "Zlmetal"
     # 作者主页
@@ -2203,6 +2203,34 @@ class CloudSubscribePatch(_PluginBase):
         """
         return cls._link_resource_type(url) in {"ed2k", "magnet"}
 
+    @classmethod
+    def _split_offline_links(cls, url: Any) -> List[str]:
+        """把候选里的离线链接拆成一条条，别整块塞给 115。
+
+        dian115 的离线型分享一条资源常带好几十集的 ed2k（换行分隔），
+        整块提交时上游 `parse_ed2k_link` 拿整段去 fullmatch 必然不中，
+        只回一句「ED2K/Magnet 链接格式无效」，一集都下不了。
+        """
+        raw = str(url or "")
+        if not raw:
+            return []
+        # 电驴链接的文件名里本来就带空格，不能按空白切：按 `|/` 收尾切，
+        # 磁力按空白/换行切（它的参数里没有裸空格）。
+        parts: List[str] = []
+        for match in re.finditer(r"ed2k://[^\r\n]*?\|/", raw, re.IGNORECASE):
+            parts.append(match.group(0).strip())
+        for match in re.finditer(r"magnet:\?\S+", raw, re.IGNORECASE):
+            parts.append(match.group(0).strip())
+        # 去重保序
+        seen: set = set()
+        unique: List[str] = []
+        for item in parts:
+            if item in seen:
+                continue
+            seen.add(item)
+            unique.append(item)
+        return unique
+
     def _offline_download_service(self, cloud: Any) -> Optional[Any]:
         """取上游的 115 离线下载能力（`OfflineDownloadOperations`）。"""
         for holder in (getattr(cloud, "_sync_handler", None), cloud):
@@ -2298,43 +2326,67 @@ class CloudSubscribePatch(_PluginBase):
             return False, "拿到的是网盘分享链接，不是离线链接"
         title = str(best.get("title") or "").strip()
         staging = self._offline_staging_path or self._offline_upstream_path(cloud)
-        try:
-            # 平台文件名只对单文件 ed2k 有意义；磁力是整包，交给网盘自己命名
-            target_name = None
-            if url.lower().startswith("ed2k://"):
-                target_name = title or None
-            submitted = service.add_offline_download(url, staging, target_name=target_name)
-        except Exception as error:
-            return False, f"提交离线下载异常：{error}"
-        if not submitted:
+        # 一条候选常常带着一整串 ed2k（dian115 的离线型分享就按集拼换行），
+        # 必须逐条提交：整块塞进去上游拿全文去 fullmatch 正则，必然判格式无效。
+        links = self._split_offline_links(url)
+        if not links:
+            return False, "候选没有可用的离线链接"
+        accepted: List[str] = []
+        rejections: List[str] = []
+        for link in links:
+            try:
+                # 平台文件名只对单文件 ed2k 有意义；磁力是整包，交给网盘自己命名
+                target_name = None
+                if link.lower().startswith("ed2k://") and len(links) == 1:
+                    target_name = title or None
+                if service.add_offline_download(link, staging, target_name=target_name):
+                    accepted.append(link)
+                else:
+                    rejections.append(link)
+            except Exception as error:
+                rejections.append(link)
+                logger.warning(
+                    f"【网盘订阅智能下载补丁】{name} 离线任务提交异常（{link[:60]}…）：{error}"
+                )
+        if not accepted:
             return False, "115 离线下载未接受该任务（可能非会员或链接无效）"
-        digest = self._offline_hash(url) or hashlib.md5(url.encode("utf-8")).hexdigest().upper()
-        pending_key = f"offline:{digest}:{sid}"
+        upstream = self._offline_upstream_path(cloud)
         now = time.time()
-        record = {
-            "pending_key": pending_key,
-            "sid": sid,
-            "name": name,
-            "title": title,
-            "url": url,
-            "hash": digest,
-            "staging": staging,
-            "upstream": self._offline_upstream_path(cloud),
-            "season": window.get("season"),
-            "episodes": list(window.get("episodes") or []),
-            "media_type": str(window.get("type") or ""),
-            "submitted_at": now,
-            "next_check_at": now + _OFFLINE_POLL_FAST_SECONDS,
-            "checks": 0,
-        }
         with self._lock:
-            self._offline_tasks[pending_key] = record
+            for link in accepted:
+                digest = (
+                    self._offline_hash(link)
+                    or hashlib.md5(link.encode("utf-8")).hexdigest().upper()
+                )
+                pending_key = f"offline:{digest}:{sid}"
+                self._offline_tasks[pending_key] = {
+                    "pending_key": pending_key,
+                    "sid": sid,
+                    "name": name,
+                    "title": title,
+                    "url": link,
+                    "hash": digest,
+                    "staging": staging,
+                    "upstream": upstream,
+                    "season": window.get("season"),
+                    "episodes": list(window.get("episodes") or []),
+                    "media_type": str(window.get("type") or ""),
+                    "submitted_at": now,
+                    "next_check_at": now + _OFFLINE_POLL_FAST_SECONDS,
+                    "checks": 0,
+                }
             self._persist()
         logger.info(
-            f"【网盘订阅智能下载补丁】{name} 离线任务已提交：{title} → {staging}"
-            f"（下完搬到 {record['upstream']}）"
+            f"【网盘订阅智能下载补丁】{name} 离线任务已提交 {len(accepted)} 条"
+            f"（被拒 {len(rejections)} 条）：{title} → {staging}（下完搬到 {upstream}）"
         )
-        return True, f"已提交 115 离线下载，暂存于 {staging}，完成后自动移至 {record['upstream']}"
+        detail = (
+            f"已提交 115 离线下载 {len(accepted)} 条，暂存于 {staging}，"
+            f"完成后自动移至 {upstream}"
+        )
+        if rejections:
+            detail += f"（{len(rejections)} 条链接 115 未接受）"
+        return True, detail
 
     def _poll_offline_tasks(self, cloud: Any) -> None:
         """巡检在等的离线任务：完成就搬到上游保存目录，失败就认栽。"""
