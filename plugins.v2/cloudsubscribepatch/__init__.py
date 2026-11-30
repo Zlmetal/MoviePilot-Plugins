@@ -210,7 +210,7 @@ class CloudSubscribePatch(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
     # 插件版本
-    plugin_version = "1.1.29"
+    plugin_version = "1.1.30"
     # 插件作者
     plugin_author = "Zlmetal"
     # 作者主页
@@ -2560,6 +2560,36 @@ class CloudSubscribePatch(_PluginBase):
         except Exception:
             return ""
 
+    def _offline_episode_in_library(
+            self, cloud: Any, record: Dict[str, Any]
+    ) -> bool:
+        """这一集是不是已经进媒体库了。
+
+        文件被 MoviePilot 整理入库后就不在中转目录、也不在上游保存目录了，
+        旧逻辑只认这两个地方，于是一直报「还没有视频文件」永不收尾。
+        """
+        episode = self._as_int(record.get("episode"), 0)
+        if episode <= 0:
+            episodes = record.get("episodes")
+            if isinstance(episodes, (list, tuple)) and len(episodes) == 1:
+                episode = self._as_int(episodes[0], 0)
+        if episode <= 0:
+            return False
+        subscribe = self._get_subscribe(int(record.get("sid") or 0))
+        if not subscribe:
+            return False
+        handler = getattr(cloud, "_sync_handler", None)
+        if not handler:
+            return False
+        try:
+            mediainfo = handler._subscribe_mediainfo(subscribe, MediaType.TV)
+            season = int(record.get("season") or getattr(subscribe, "season", 1) or 1)
+            library = cloud._library_episodes(mediainfo, season) or []
+        except Exception as error:
+            logger.debug(f"【网盘订阅智能下载补丁】查媒体库集数失败：{error}")
+            return False
+        return episode in {int(e) for e in library if str(e).isdigit()}
+
     def _offline_upstream_has(
             self, query: Any, record: Dict[str, Any], upstream: str
     ) -> str:
@@ -2686,6 +2716,16 @@ class CloudSubscribePatch(_PluginBase):
                     cloud, int(record.get("sid") or 0), record
                 )
                 return True, f"文件已在上游 {upstream}"
+            if self._offline_episode_in_library(cloud, record):
+                logger.info(
+                    f"【网盘订阅智能下载补丁】这一集已经在媒体库里了，按完成处理："
+                    f"{record.get('file_name') or record.get('title')}"
+                )
+                self._confirm_subscribe_progress(
+                    cloud, int(record.get("sid") or 0), record,
+                    episode=self._as_int(record.get("episode"), 0) or None,
+                )
+                return True, "文件已整理进媒体库"
             return False, "中转目录里还没有视频文件"
         moved_count = 0
         for item in videos:

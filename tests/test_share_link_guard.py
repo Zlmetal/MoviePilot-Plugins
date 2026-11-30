@@ -336,3 +336,44 @@ class EpisodeFromNameTest(unittest.TestCase):
         }
         for name, expected in cases.items():
             self.assertEqual(P._episode_from_name(name), expected, name)
+
+
+class OfflineLibraryFallbackTest(unittest.TestCase):
+    """文件被整理进媒体库后，离线任务要能收尾，不能一直报「还没有视频文件」。"""
+
+    def setUp(self):
+        self.plugin = csp.CloudSubscribePatch()
+        self.plugin._offline_tasks = {}
+        self.plugin._lock = __import__("threading").RLock()
+        self.plugin._persist = lambda: None
+        self.plugin._dry_run = False
+        self.plugin._notify = False
+        self.plugin._get_subscribe = lambda sid: MagicMock(name="sub", season=1)
+        self.plugin._confirm_subscribe_progress = MagicMock()
+        self.cloud = MagicMock()
+        self.cloud._sync_handler._subscribe_mediainfo = MagicMock(return_value=MagicMock())
+        self.cloud._library_episodes = MagicMock(return_value=[1, 2, 11])
+        self.cloud._sync_handler._cloud_query = MagicMock()
+        self.cloud._sync_handler._cloud_query.list_offline_task_files.return_value = []
+        self.cloud._sync_handler._cloud_query.list_files_recursive.return_value = []
+        self.cloud._sync_handler._cloud_mutations = MagicMock()
+
+    def test_episode_in_library_counts_done(self):
+        record = {"sid": 66, "file_name": "后会友期 S01E11.mkv", "episode": 11,
+                  "season": 1, "title": "后会友期 S01E11", "staging": "/离线中转",
+                  "upstream": "/待整理", "media_type": "电视剧"}
+        self.assertTrue(self.plugin._offline_episode_in_library(self.cloud, record))
+        moved, detail = self.plugin._relocate_offline(
+            self.cloud, record, {"completed": True})
+        self.assertTrue(moved, detail)
+        assert "媒体库" in detail
+
+    def test_episode_not_in_library_keeps_waiting(self):
+        record = {"sid": 66, "file_name": "后会友期 S01E12.mkv", "episode": 12,
+                  "season": 1, "title": "后会友期 S01E12", "staging": "/离线中转",
+                  "upstream": "/待整理", "media_type": "电视剧"}
+        self.assertFalse(self.plugin._offline_episode_in_library(self.cloud, record))
+        moved, detail = self.plugin._relocate_offline(
+            self.cloud, record, {"completed": True})
+        self.assertFalse(moved)
+        self.assertIn("还没有视频文件", detail)
