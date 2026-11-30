@@ -210,7 +210,7 @@ class CloudSubscribePatch(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
     # 插件版本
-    plugin_version = "1.1.39"
+    plugin_version = "1.1.40"
     # 插件作者
     plugin_author = "Zlmetal"
     # 作者主页
@@ -933,6 +933,14 @@ class CloudSubscribePatch(_PluginBase):
                 "summary": "立即检查一次离线任务",
                 "description": "不等巡检周期，马上核对在等的离线任务并尝试搬运已完成的文件",
             },
+            {
+                "path": "/media_probe",
+                "endpoint": self._api_media_probe,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "查看上游扫的是哪个媒体目录",
+                "description": "逐个订阅打印上游同步助手算出的媒体库根目录、季目录、目录里实际能扫到的集数，用来排查「媒体库与网盘均不存在」",
+            },
         ]
 
     def _api_status(self) -> dict:
@@ -991,6 +999,83 @@ class CloudSubscribePatch(_PluginBase):
         return {
             "success": True,
             "data": {"checked": len(pending), "results": results},
+        }
+
+    def _api_media_probe(self) -> dict:
+        """
+        把上游同步助手自己算出来的媒体目录、季目录、能扫到的集数全打印出来。
+
+        上游 `_reconcile_subscribe_physical_episodes` 会按 `_CLOUD_MEDIA_ROOT`
+        扫季目录，扫不到就把订阅进度清空。扫错目录时补丁侧完全看不出来，
+        所以这里直接把上游的眼睛借过来用。
+        """
+        cloud = self._cloud_plugin()
+        if not cloud:
+            return {"success": False, "message": "未找到「网盘订阅助手」实例"}
+        handler = getattr(cloud, "_sync_handler", None)
+        if not handler:
+            return {"success": False, "message": "网盘订阅助手没有同步处理器"}
+
+        rows: List[Dict[str, Any]] = []
+        try:
+            from app.db.subscribe_oper import SubscribeOper
+            subscribes = list(SubscribeOper().list("R") or [])
+        except Exception as error:  # noqa: BLE001
+            return {"success": False, "message": f"读取订阅失败：{error}"}
+
+        for subscribe in subscribes:
+            row: Dict[str, Any] = {
+                "sid": getattr(subscribe, "id", None),
+                "name": getattr(subscribe, "name", None),
+                "season": getattr(subscribe, "season", None),
+                "note": list(getattr(subscribe, "note", None) or []),
+            }
+            try:
+                media_type = self._media_type(getattr(subscribe, "type", None)) or MediaType.TV
+                mediainfo = handler._subscribe_mediainfo(subscribe, media_type)
+            except Exception as error:  # noqa: BLE001
+                row["mediainfo_error"] = str(error)[:200]
+                rows.append(row)
+                continue
+            root = str(getattr(handler, "_CLOUD_MEDIA_ROOT", "") or "")
+            row["media_root"] = root
+            season = int(getattr(subscribe, "season", 1) or 1)
+            total = int(getattr(subscribe, "total_episode", 0) or 0)
+            start = int(getattr(subscribe, "start_episode", 1) or 1)
+            try:
+                if media_type == MediaType.TV:
+                    resolved = handler._resolve_resource_season_dir(root, subscribe, mediainfo, season)
+                    row["season_dir"] = str(resolved) if resolved else ""
+                    valid, episodes, label = handler._scan_cloud_resource_episodes(
+                        subscribe=subscribe,
+                        mediainfo=mediainfo,
+                        season=season,
+                        start_episode=start,
+                        total_episode=total,
+                    )
+                    row["scan_valid"] = bool(valid)
+                    row["scan_label"] = label
+                    row["scanned_episodes"] = sorted(int(e) for e in (episodes or set()))
+                else:
+                    found = handler._find_cloud_movie_file(subscribe, mediainfo)
+                    row["movie_found"] = bool(found)
+            except Exception as error:  # noqa: BLE001
+                row["scan_error"] = str(error)[:300]
+            try:
+                row["library_episodes"] = sorted(
+                    {int(v) for v in (cloud._library_episodes(mediainfo, season) or []) if int(v) > 0}
+                )
+            except Exception as error:  # noqa: BLE001
+                row["library_error"] = str(error)[:200]
+            rows.append(row)
+
+        return {
+            "success": True,
+            "data": {
+                "media_root": str(getattr(handler, "_CLOUD_MEDIA_ROOT", "") or ""),
+                "transfer_path": str(getattr(handler, "_cloud_transfer_path", "") or ""),
+                "subscribes": rows,
+            },
         }
 
     def _api_offline_probe(self) -> dict:
