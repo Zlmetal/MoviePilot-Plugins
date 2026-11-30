@@ -210,7 +210,7 @@ class CloudSubscribePatch(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
     # 插件版本
-    plugin_version = "1.1.25"
+    plugin_version = "1.1.26"
     # 插件作者
     plugin_author = "Zlmetal"
     # 作者主页
@@ -2365,6 +2365,7 @@ class CloudSubscribePatch(_PluginBase):
                     "name": name,
                     "title": title,
                     "url": link,
+                    "file_name": self._offline_link_name(link),
                     "hash": digest,
                     "staging": staging,
                     "upstream": upstream,
@@ -2523,6 +2524,43 @@ class CloudSubscribePatch(_PluginBase):
                 videos.append(item)
         return videos
 
+    @classmethod
+    def _offline_link_name(cls, link: str) -> str:
+        """从磁力/电驴链接里取出它自己的文件名（ed2k 第三段就是文件名）。"""
+        raw = str(link or "").strip()
+        if not raw:
+            return ""
+        if raw.lower().startswith("ed2k://"):
+            parts = raw.split("|")
+            # ed2k://|file|<名字>|<大小>|<哈希>|/
+            if len(parts) >= 3 and parts[2]:
+                return parts[2].strip()
+            return ""
+        try:
+            from urllib.parse import parse_qs, unquote
+            query = raw.split("?", 1)[1] if "?" in raw else ""
+            name = (parse_qs(query).get("dn") or [""])[0]
+            return unquote(name).strip()
+        except Exception:
+            return ""
+
+    def _offline_claimed(self, record: Dict[str, Any], file_name: str) -> bool:
+        """别的离线任务已经认领过这个文件没。
+
+        一条 dian115 资源带一集一条链接时，两个任务的中转目录是同一个，
+        谁先跑完就把目录里的文件全搬走，后一个永远搬不到、一直重试。
+        """
+        for other in list(self._offline_tasks.values()):
+            if other is record:
+                continue
+            if str(other.get("pending_key") or "") == str(record.get("pending_key") or ""):
+                continue
+            if str(other.get("file_name") or "") == file_name:
+                return True
+            if str(other.get("title") or "") == file_name:
+                return True
+        return False
+
     def _relocate_offline(
             self, cloud: Any, record: Dict[str, Any], task: Dict[str, Any]
     ) -> Tuple[bool, str]:
@@ -2556,6 +2594,22 @@ class CloudSubscribePatch(_PluginBase):
         except Exception as error:
             return False, f"列目录失败：{error}"
         videos = self._offline_videos(files)
+        # 同一个中转目录里可能躺着好几个任务的产物（一条 dian115 资源
+        # 按集拆成多个离线任务时就是这样）。只搬属于自己这条链接的文件，
+        # 已被别的任务认领的一律跳过，否则先跑完的那个会把整目录搬空，
+        # 后面的任务永远搬不到、不停重试。
+        own_name = str(record.get("file_name") or "").strip()
+        if own_name:
+            own_stem = own_name.rsplit(".", 1)[0].lower()
+            videos = [
+                item for item in videos
+                if str(getattr(item, "name", "") or "").lower() == own_name.lower()
+                or str(getattr(item, "name", "") or "").rsplit(".", 1)[0].lower() == own_stem
+            ]
+        videos = [
+            item for item in videos
+            if not self._offline_claimed(record, str(getattr(item, "name", "") or ""))
+        ]
         if not videos:
             return False, "中转目录里还没有视频文件"
         moved_count = 0

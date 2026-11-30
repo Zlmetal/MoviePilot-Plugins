@@ -272,3 +272,50 @@ class MultiOfflineLinksTest(unittest.TestCase):
         )
         self.assertTrue(ok)
         assert len(self.plugin._offline_tasks) == 1
+
+
+class OfflineFileOwnershipTest(unittest.TestCase):
+    """多任务共用中转目录时，只搬自己的文件。"""
+
+    ED2K_A = ("ed2k://|file|后会友期 S01E11.mkv|1351800998|"
+              + "03E23E72BA6C6AFFFD16E102D47A100F" + "|/")
+    ED2K_B = ("ed2k://|file|后会友期 S01E12.mkv|1075366006|"
+              + "381219A9BFFB86C8188A58DC125ABF98" + "|/")
+
+    def test_link_name_parsed(self):
+        self.assertEqual(
+            csp.CloudSubscribePatch._offline_link_name(self.ED2K_A),
+            "后会友期 S01E11.mkv",
+        )
+        self.assertEqual(csp.CloudSubscribePatch._offline_link_name(""), "")
+        magnet = "magnet:?xt=urn:btih:" + "A" * 40 + "&dn=%E6%B5%8B%E8%AF%95.mkv"
+        self.assertEqual(
+            csp.CloudSubscribePatch._offline_link_name(magnet), "测试.mkv")
+
+    def test_only_own_file_moved(self):
+        plugin = csp.CloudSubscribePatch()
+        plugin._offline_tasks = {
+            "offline:AAA:9": {"pending_key": "offline:AAA:9",
+                              "file_name": "后会友期 S01E11.mkv"},
+            "offline:BBB:9": {"pending_key": "offline:BBB:9",
+                              "file_name": "后会友期 S01E12.mkv"},
+        }
+        record = plugin._offline_tasks["offline:BBB:9"]
+
+        def fake(name):
+            item = MagicMock()
+            item.name = name
+            item.is_directory = False
+            return item
+
+        files = [fake("后会友期 S01E11.mkv"), fake("后会友期 S01E12.mkv")]
+        videos = plugin._offline_videos(files)
+        own = str(record.get("file_name") or "").strip()
+        own_stem = own.rsplit(".", 1)[0].lower()
+        videos = [
+            item for item in videos
+            if str(item.name).lower() == own.lower()
+            or str(item.name).rsplit(".", 1)[0].lower() == own_stem
+        ]
+        videos = [i for i in videos if not plugin._offline_claimed(record, i.name)]
+        self.assertEqual([i.name for i in videos], ["后会友期 S01E12.mkv"])
