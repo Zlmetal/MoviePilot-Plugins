@@ -210,7 +210,7 @@ class CloudSubscribePatch(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
     # 插件版本
-    plugin_version = "1.1.26"
+    plugin_version = "1.1.27"
     # 插件作者
     plugin_author = "Zlmetal"
     # 作者主页
@@ -2544,6 +2544,27 @@ class CloudSubscribePatch(_PluginBase):
         except Exception:
             return ""
 
+    def _offline_upstream_has(
+            self, query: Any, record: Dict[str, Any], upstream: str
+    ) -> str:
+        """上游目录里是否已经有这条任务的文件，有就返回文件名。"""
+        own = str(record.get("file_name") or "").strip()
+        if not own:
+            return ""
+        own_lower = own.lower()
+        own_stem = own_lower.rsplit(".", 1)[0]
+        try:
+            files = query.list_files_recursive(upstream, max_depth=6) or []
+        except Exception as error:
+            logger.debug(f"【网盘订阅智能下载补丁】列上游目录失败：{error}")
+            return ""
+        for item in files:
+            name = str(getattr(item, "name", "") or "")
+            lowered = name.lower()
+            if lowered == own_lower or lowered.rsplit(".", 1)[0] == own_stem:
+                return name
+        return ""
+
     def _offline_claimed(self, record: Dict[str, Any], file_name: str) -> bool:
         """别的离线任务已经认领过这个文件没。
 
@@ -2611,6 +2632,20 @@ class CloudSubscribePatch(_PluginBase):
             if not self._offline_claimed(record, str(getattr(item, "name", "") or ""))
         ]
         if not videos:
+            # 中转目录空了不一定是没下完：同一个中转目录里别的任务可能
+            # 已经把它一起搬走了（旧版本不加区分地整目录搬）。这时去上游
+            # 目录看一眼，自己的文件已经在那儿就算完成，别每 2 分钟空转重试。
+            already = self._offline_upstream_has(query, record, upstream)
+            if already:
+                logger.info(
+                    f"【网盘订阅智能下载补丁】中转目录里没有，但 {already} 已在上游"
+                    f" {upstream}，按完成处理：{record.get('title')}"
+                )
+                self._record_offline_history(cloud, record, upstream, already)
+                self._confirm_subscribe_progress(
+                    cloud, int(record.get("sid") or 0), record
+                )
+                return True, f"文件已在上游 {upstream}"
             return False, "中转目录里还没有视频文件"
         moved_count = 0
         for item in videos:
