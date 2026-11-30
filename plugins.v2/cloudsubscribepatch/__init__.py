@@ -210,7 +210,7 @@ class CloudSubscribePatch(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
     # 插件版本
-    plugin_version = "1.1.37"
+    plugin_version = "1.1.38"
     # 插件作者
     plugin_author = "Zlmetal"
     # 作者主页
@@ -3072,6 +3072,10 @@ class CloudSubscribePatch(_PluginBase):
                     f"【网盘订阅智能下载补丁】{getattr(subscribe, 'name', sid)} "
                     f"订阅进度已更新（剩余缺集 {remaining}）"
                 )
+                # 上游那套是按媒体服务器索引算的：扫库滞后时，已经下完入库的集
+                # 它不认，note 里就一直缺着一集、订阅永远收不了尾。这里把确认
+                # 过的集补进 note（note 记的就是「已下载集数」）。
+                self._merge_subscribe_note(sid, subscribe, episodes)
                 return
             except Exception as error:
                 logger.warning(
@@ -3092,6 +3096,31 @@ class CloudSubscribePatch(_PluginBase):
                 )
         except Exception as error:
             logger.warning(f"【网盘订阅智能下载补丁】写订阅进度失败：{error}")
+
+    def _merge_subscribe_note(
+            self, sid: int, subscribe: Any, episodes: List[int]
+    ) -> None:
+        """把确认完成的集号并进订阅的 note。"""
+        wanted = {int(item) for item in (episodes or []) if int(item) > 0}
+        if not wanted:
+            return
+        try:
+            fresh = self._get_subscribe(sid) or subscribe
+            current = {
+                int(item) for item in (getattr(fresh, "note", None) or [])
+                if str(item).isdigit()
+            }
+            merged = sorted(current | wanted)
+            if merged == sorted(current):
+                return
+            from app.db.subscribe_oper import SubscribeOper
+            SubscribeOper().update(sid, {"note": merged})
+            logger.info(
+                f"【网盘订阅智能下载补丁】{getattr(fresh, 'name', sid)} "
+                f"已补全订阅进度：{merged}"
+            )
+        except Exception as error:
+            logger.warning(f"【网盘订阅智能下载补丁】补订阅进度失败：{error}")
 
     def _reschedule_offline(
             self, key: str, record: Dict[str, Any], now: Optional[float]
