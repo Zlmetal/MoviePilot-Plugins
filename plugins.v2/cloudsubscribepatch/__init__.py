@@ -210,7 +210,7 @@ class CloudSubscribePatch(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
     # 插件版本
-    plugin_version = "1.1.35"
+    plugin_version = "1.1.36"
     # 插件作者
     plugin_author = "Zlmetal"
     # 作者主页
@@ -2751,6 +2751,46 @@ class CloudSubscribePatch(_PluginBase):
                 return True
         return False
 
+    def _offline_library_episodes(
+            self, cloud: Any, record: Dict[str, Any]
+    ) -> List[int]:
+        """媒体库里已经有这一季的哪些集（索引 + 整理历史两路合并）。"""
+        found: set = set()
+        subscribe = self._get_subscribe(int(record.get("sid") or 0))
+        handler = getattr(cloud, "_sync_handler", None)
+        if subscribe and handler:
+            try:
+                mediainfo = handler._subscribe_mediainfo(subscribe, MediaType.TV)
+                season = int(record.get("season") or getattr(subscribe, "season", 1) or 1)
+                for value in cloud._library_episodes(mediainfo, season) or []:
+                    if str(value).isdigit() and int(value) > 0:
+                        found.add(int(value))
+            except Exception as error:
+                logger.debug(f"【网盘订阅智能下载补丁】读媒体库集数失败：{error}")
+        name = str(record.get("name") or "").strip()
+        if name:
+            try:
+                from app.db.transferhistory_oper import TransferHistoryOper
+                rows = TransferHistoryOper().get_by_title(name) or []
+            except Exception:
+                rows = []
+            season = self._as_int(record.get("season"), 0)
+            for row in rows:
+                if getattr(row, "status", None) is False:
+                    continue
+                dest = str(getattr(row, "dest", "") or "")
+                if not dest:
+                    continue
+                raw_seasons = str(getattr(row, "seasons", "") or "")
+                if season > 0 and raw_seasons:
+                    matched = re.search(r"(\d{1,2})", raw_seasons)
+                    if matched and int(matched.group(1)) != season:
+                        continue
+                episode = self._episode_from_name(dest)
+                if episode > 0:
+                    found.add(episode)
+        return sorted(found)
+
     def _offline_episode_in_library(
             self, cloud: Any, record: Dict[str, Any]
     ) -> bool:
@@ -2931,9 +2971,19 @@ class CloudSubscribePatch(_PluginBase):
                     f"【网盘订阅智能下载补丁】这一集已经在媒体库里了，按完成处理："
                     f"{record.get('file_name') or record.get('title')}"
                 )
+                # 收尾时把库里已有的整季集数一起回写：一次只写自己这一集的话，
+                # 另一集要是先被记错/漏记，订阅会永远差一集收不了尾
+                merged = self._offline_library_episodes(cloud, record)
+                own = self._episode_from_name(
+                    str(record.get("file_name") or record.get("title") or "")
+                ) or self._as_int(record.get("episode"), 0)
+                if own > 0 and own not in merged:
+                    merged.append(own)
+                done = dict(record)
+                if merged:
+                    done["episodes"] = sorted(merged)
                 self._confirm_subscribe_progress(
-                    cloud, int(record.get("sid") or 0), record,
-                    episode=self._as_int(record.get("episode"), 0) or None,
+                    cloud, int(record.get("sid") or 0), done, episode=None,
                 )
                 return True, "文件已整理进媒体库"
             return False, "中转目录里还没有视频文件"
