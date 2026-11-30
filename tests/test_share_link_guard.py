@@ -420,3 +420,20 @@ class OfflineMediaDirFallbackTest(unittest.TestCase):
         self.assertEqual(
             self.plugin._episode_from_name(str(record["file_name"])), 11
         )
+
+
+class TransferHistoryFallbackTest(unittest.TestCase):
+    """整理历史里已有该集时按入库处理（媒体库根配错也能收尾）。"""
+
+    def test_history_hit_counts_done(self):
+        plugin = csp.CloudSubscribePatch()
+        plugin._get_subscribe = lambda sid: MagicMock(name="后会友期", season=1)
+        row = MagicMock(status=True, episodes="E11", dest="/新影视库/x/S01E11.mp4", src="")
+        with unittest.mock.patch.object(
+                plugin, "_offline_in_transfer_history", return_value=True):
+            cloud = MagicMock()
+            cloud._sync_handler._subscribe_mediainfo = MagicMock(return_value=MagicMock())
+            cloud._library_episodes = MagicMock(return_value=[1, 2])
+            record = {"sid": 66, "file_name": "后会友期 S01E11.mp4", "episode": 11,
+                      "season": 1, "title": "后会友期 S01E11", "name": "后会友期"}
+            self.assertTrue(plugin._offline_episode_in_library(cloud, record))
