@@ -210,7 +210,7 @@ class CloudSubscribePatch(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
     # 插件版本
-    plugin_version = "1.1.40"
+    plugin_version = "1.1.41"
     # 插件作者
     plugin_author = "Zlmetal"
     # 作者主页
@@ -1039,6 +1039,23 @@ class CloudSubscribePatch(_PluginBase):
                 continue
             root = str(getattr(handler, "_CLOUD_MEDIA_ROOT", "") or "")
             row["media_root"] = root
+            try:
+                from app.helper.directory import DirectoryHelper
+                picked = DirectoryHelper().get_dir(media=mediainfo, include_unsorted=False)
+                if picked:
+                    row["directory"] = {
+                        "name": getattr(picked, "name", None),
+                        "storage": getattr(picked, "storage", None),
+                        "library_path": getattr(picked, "library_path", None),
+                        "library_type_folder": getattr(picked, "library_type_folder", None),
+                        "library_category_folder": getattr(picked, "library_category_folder", None),
+                        "media_type": getattr(picked, "media_type", None),
+                        "media_category": getattr(picked, "media_category", None),
+                    }
+                else:
+                    row["directory"] = None
+            except Exception as error:  # noqa: BLE001
+                row["directory_error"] = str(error)[:200]
             season = int(getattr(subscribe, "season", 1) or 1)
             total = int(getattr(subscribe, "total_episode", 0) or 0)
             start = int(getattr(subscribe, "start_episode", 1) or 1)
