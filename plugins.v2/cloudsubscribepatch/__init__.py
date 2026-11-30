@@ -1887,7 +1887,9 @@ class CloudSubscribePatch(_PluginBase):
                     continue
                 # 等待期内分享可能已被取消，提交前强制重查一次（不吃 6 小时缓存）
                 url = str(resource.get("url") or "").strip()
-                if url and service:
+                # 磁力/电驴不查分享状态：115 的分享接口只认分享链接，
+                # 拿 ed2k 去问必然判无效，能补缺集的离线候选就这么被扔了
+                if url and service and not self._is_offline_link(url):
                     if self._check_share_alive(service, url, name, force=True) is False:
                         logger.info(
                             f"【网盘订阅智能下载补丁】{name} 第 {index + 1} 名链接已失效，顺位下一个"
@@ -3073,6 +3075,9 @@ class CloudSubscribePatch(_PluginBase):
         """剔掉分享链接已失效的候选；需解锁/需领取的没有直链，跳过校验。
 
         只为带 url 的候选查一次，且单轮有次数上限（115 有 QPS 限制）。
+        磁力/电驴绝不能拿去查：115 的分享状态接口只认分享链接，拿 ed2k 或
+        磁力去问必然回「无效的 ED2K 或 Magnet 链接」，补丁就把真正能补缺集
+        的离线候选当失效扔了——缺集永远补不上就是这么来的。
         """
         service = self._share_transfer_service(cloud)
         if not service:
@@ -3081,7 +3086,7 @@ class CloudSubscribePatch(_PluginBase):
         for item in candidates:
             resource = item.get("resource") or {}
             url = str(resource.get("url") or "").strip()
-            if not url:
+            if not url or self._is_offline_link(url):
                 alive.append(item)
                 continue
             budget = getattr(self, "_share_budget", _SHARE_CHECK_BUDGET)
@@ -3101,7 +3106,8 @@ class CloudSubscribePatch(_PluginBase):
             return False
         service = self._share_transfer_service(cloud)
         url = str((best.get("resource") or {}).get("url") or "").strip()
-        if not service or not url:
+        if not service or not url or self._is_offline_link(url):
+            # 磁力/电驴没有「分享失效」这回事，别拿它去问分享状态接口
             return False
         return self._check_share_alive(service, url, str(best.get("title") or "")) is False
 

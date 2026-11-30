@@ -168,3 +168,53 @@ class OfflineBranchFallsBackToTransferTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OfflineLinkNotCheckedTest(unittest.TestCase):
+    """磁力/电驴不能拿去查分享状态：115 只回「无效的 ED2K 或 Magnet 链接」。"""
+
+    def setUp(self):
+        self.plugin = csp.CloudSubscribePatch()
+        self.plugin._share_budget = 5
+        self.service = MagicMock()
+        self.service.check_share_status.return_value = MagicMock(
+            is_valid=False, status_text="无效的 ED2K 或 Magnet 链接")
+        self.cloud = MagicMock()
+        self.plugin._share_transfer_service = lambda _c: self.service
+
+    def _ed2k(self):
+        return ("ed2k://|file|后会友期 S01E11.mkv|1351800998|"
+                + "03E23E72BA6C6AFFFD16E102D47A100F" + "|/")
+
+    def test_verify_candidates_keeps_ed2k(self):
+        alive = self.plugin._verify_candidates(
+            self.cloud, [make_candidate("缺集 11", 85, tier=1.5, url=self._ed2k())])
+        self.assertEqual(len(alive), 1, "电驴候选不该被分享状态接口判死")
+        self.service.check_share_status.assert_not_called()
+
+    def test_verify_candidates_still_checks_share(self):
+        """真分享链接照旧校验，别把该查的也放过了。"""
+        self.service.check_share_status.return_value = MagicMock(
+            is_valid=True, status_text="")
+        self.plugin._verify_candidates(
+            self.cloud, [make_candidate("整季", 50, tier=0, url=SHARE_URL)])
+        self.service.check_share_status.assert_called_once()
+
+    def test_best_dead_skips_ed2k(self):
+        best = make_candidate("缺集 11", 85, tier=1.5, url=self._ed2k())
+        self.assertFalse(self.plugin._is_best_dead(self.cloud, best))
+        self.service.check_share_status.assert_not_called()
+
+    def test_submit_worker_does_not_check_offline_link(self):
+        self.plugin._notify = False
+        self.plugin._acquire_gate = lambda _k: True
+        self.plugin._release_gate = lambda _k: None
+        self.plugin._mark_released = MagicMock()
+        self.plugin._submit_offline = MagicMock(return_value=(True, "已提交"))
+        candidate = make_candidate("缺集 11", 85, tier=1.5, url=self._ed2k())
+        self.plugin._submit_worker(
+            {"sid": 12, "name": "测试剧", "expire_at": 9_999_999_999.0},
+            self.cloud, [candidate], "测试剧", 12,
+        )
+        self.service.check_share_status.assert_not_called()
+        self.plugin._submit_offline.assert_called_once()
