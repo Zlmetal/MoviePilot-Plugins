@@ -210,7 +210,7 @@ class CloudSubscribePatch(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
     # 插件版本
-    plugin_version = "1.1.36"
+    plugin_version = "1.1.37"
     # 插件作者
     plugin_author = "Zlmetal"
     # 作者主页
@@ -1438,6 +1438,9 @@ class CloudSubscribePatch(_PluginBase):
                 existing = {
                     int(value) for value in raw_note if str(value).isdigit()
                 }
+            # 媒体服务器没扫到、但 MP 已经 move 进库的集也算已有，
+            # 否则缺集会一直把已入库的那一集算成缺
+            existing |= set(self._organized_episodes(subscribe, season))
             return sorted(expected - existing)
         except Exception as error:
             logger.debug(
@@ -2566,6 +2569,43 @@ class CloudSubscribePatch(_PluginBase):
         except Exception:
             return ""
 
+    def _organized_episodes(
+            self, subscribe: Any, season: int
+    ) -> List[int]:
+        """MoviePilot 已经整理入库（move）过的集号。
+
+        媒体服务器扫库慢的时候 `_library_episodes` 只认得旧集数，缺集会
+        一直算错、反复去搜已经入库的那一集。整理历史是 MP 自己写的账。
+        """
+        name = str(getattr(subscribe, "name", "") or "").strip()
+        if not name:
+            return []
+        try:
+            from app.db.transferhistory_oper import TransferHistoryOper
+            rows = TransferHistoryOper().get_by_title(name) or []
+        except Exception as error:
+            logger.debug(f"【网盘订阅智能下载补丁】查整理历史失败：{error}")
+            return []
+        found: set = set()
+        for row in rows:
+            if not getattr(row, "status", False):
+                continue
+            if str(getattr(row, "mode", "") or "").lower() != "move":
+                continue
+            dest = str(getattr(row, "dest", "") or "")
+            if not dest:
+                continue
+            if season > 0:
+                raw_seasons = str(getattr(row, "seasons", "") or "")
+                if raw_seasons:
+                    matched = re.search(r"(\d{1,2})", raw_seasons)
+                    if matched and int(matched.group(1)) != season:
+                        continue
+            episode = self._episode_from_name(dest)
+            if episode > 0:
+                found.add(episode)
+        return sorted(found)
+
     def _offline_episode_in_history(
             self, record: Dict[str, Any], episode: int
     ) -> bool:
@@ -2605,83 +2645,6 @@ class CloudSubscribePatch(_PluginBase):
                         f"{getattr(row, 'date', '')} → {getattr(row, 'dest', '')}"
                     )
                     return True
-        return False
-
-    def _offline_in_transfer_history(
-            self, title: str, episode: int
-    ) -> bool:
-        """MoviePilot 自己的整理历史里有没有这一集（这里比媒体服务器索引准）。
-
-        上游把「离线下载的保存目录」配成了 ``/记录``（不是真媒体库），按那个
-        目录去翻文件必然空手而归。整理历史是 MoviePilot 亲口记下的账：
-        源路径、目标路径、季集号都在，查它最靠谱。
-        """
-        name = str(title or "").strip()
-        if not name or episode <= 0:
-            return False
-        try:
-            from app.db.transferhistory_oper import TransferHistoryOper
-        except Exception as error:
-            logger.debug(f"【网盘订阅智能下载补丁】导入整理历史失败：{error}")
-            return False
-        try:
-            rows = TransferHistoryOper().get_by_title(name) or []
-        except Exception as error:
-            logger.debug(f"【网盘订阅智能下载补丁】查整理历史失败：{error}")
-            return False
-        for row in rows:
-            if str(getattr(row, "status", "") or "") != "1" and not getattr(row, "status", False):
-                continue
-            raw = str(getattr(row, "episodes", "") or "")
-            numbers = {int(v) for v in re.findall(r"\d+", raw) if str(v).isdigit()}
-            if episode in numbers:
-                logger.info(
-                    f"【网盘订阅智能下载补丁】整理历史里已有第 {episode} 集："
-                    f"{getattr(row, 'dest', '') or getattr(row, 'src', '')}"
-                )
-                return True
-        return False
-
-    def _offline_in_transfer_history(
-            self, record: Dict[str, Any], episode: int
-    ) -> bool:
-        """MoviePilot 的整理历史里有没有这一集。
-
-        媒体库根目录可能和上游配置的不一致（实测配的是 /记录、实际在
-        /新影视库），靠目录推算会永远找不到；整理历史是 MP 自己写的，
-        最可靠。
-        """
-        try:
-            from app.db.transferhistory_oper import TransferHistoryOper
-        except Exception as error:
-            logger.debug(f"【网盘订阅智能下载补丁】整理历史组件不可用：{error}")
-            return False
-        name = str(record.get("name") or "").strip()
-        if not name:
-            return False
-        season = self._as_int(record.get("season"), 0)
-        try:
-            rows = TransferHistoryOper().get_by_title(name) or []
-        except Exception as error:
-            logger.debug(f"【网盘订阅智能下载补丁】查整理历史失败：{error}")
-            return False
-        for row in rows:
-            if getattr(row, "status", None) is False:
-                continue
-            dest = str(getattr(row, "dest", "") or "")
-            if not dest:
-                continue
-            if self._episode_from_name(dest) != episode:
-                continue
-            raw_seasons = str(getattr(row, "seasons", "") or "")
-            if season > 0 and raw_seasons:
-                found = re.search(r"(\d{1,2})", raw_seasons)
-                if found and int(found.group(1)) != season:
-                    continue
-            logger.info(
-                f"【网盘订阅智能下载补丁】整理历史里已有第 {episode} 集：{dest}"
-            )
-            return True
         return False
 
     def _offline_media_dir(
@@ -2822,18 +2785,12 @@ class CloudSubscribePatch(_PluginBase):
             logger.debug(f"【网盘订阅智能下载补丁】查媒体库集数失败：{error}")
             return False
         known = {int(e) for e in library if str(e).isdigit()}
-        if episode not in known and self._offline_episode_in_history(
-                record, episode):
-            return True
-        if episode not in known and self._offline_in_transfer_history(record, episode):
-            return True
-        if episode not in known and self._offline_episode_on_disk(
-                cloud, record, episode):
-            return True
-        if episode not in known and self._offline_in_transfer_history(
-                str(getattr(subscribe, "name", "") or record.get("name") or ""),
-                episode):
-            return True
+        if episode not in known:
+            # 媒体服务器扫库有延迟，索引里没有时再看两处：MP 自己的整理历史
+            # （最准，不受媒体库根目录配错影响）、网盘媒体库目录实盘
+            if (self._offline_episode_in_history(record, episode)
+                    or self._offline_episode_on_disk(cloud, record, episode)):
+                return True
         logger.info(
             f"【网盘订阅智能下载补丁】查媒体库：第 {episode} 集"
             f"{'在' if episode in known else '不在'}库里（库里共 {len(known)} 集：{sorted(known)[:20]}）"
