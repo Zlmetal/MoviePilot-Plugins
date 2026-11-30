@@ -210,7 +210,7 @@ class CloudSubscribePatch(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
     # 插件版本
-    plugin_version = "1.1.27"
+    plugin_version = "1.1.28"
     # 插件作者
     plugin_author = "Zlmetal"
     # 作者主页
@@ -319,6 +319,12 @@ class CloudSubscribePatch(_PluginBase):
         saved = self.get_data(_DATA_KEY)
         released = self.get_data(_RELEASED_KEY)
         pending_offline = self.get_data(_OFFLINE_TASKS_KEY)
+        if isinstance(pending_offline, dict):
+            for item in pending_offline.values():
+                if isinstance(item, dict) and not item.get("file_name"):
+                    item["file_name"] = self._offline_link_name(
+                        str(item.get("url") or "")
+                    )
         with self._lock:
             self._windows = dict(saved) if isinstance(saved, dict) else {}
             self._offline_tasks = (
@@ -2549,6 +2555,9 @@ class CloudSubscribePatch(_PluginBase):
     ) -> str:
         """上游目录里是否已经有这条任务的文件，有就返回文件名。"""
         own = str(record.get("file_name") or "").strip()
+        if not own:
+            # 1.1.26 之前落盘的老任务没有 file_name 字段，退回用标题认领
+            own = str(record.get("title") or "").strip()
         if not own:
             return ""
         own_lower = own.lower()
