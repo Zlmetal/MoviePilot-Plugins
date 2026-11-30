@@ -454,3 +454,60 @@ class OrganizedEpisodesTest(unittest.TestCase):
                     get_by_title=MagicMock(return_value=[row, row2]))))}):
             got = plugin._organized_episodes(sub, 1)
         self.assertEqual(got, [11])
+
+
+class ReconcileNotesTest(unittest.TestCase):
+    """订阅进度校正：只补不退，只认这一季的集。"""
+
+    def _run(self, note, organized, library, total=12):
+        plugin = csp.CloudSubscribePatch()
+        plugin._enabled = True
+        plugin._dry_run = False
+        plugin._reconcile_notes = True
+        sub = MagicMock(name="后会友期", id=66, type="电视剧", season=1,
+                        total_episode=total, start_episode=1, note=list(note))
+        oper = MagicMock()
+        oper.list = MagicMock(return_value=[sub])
+        handler = MagicMock()
+        handler._subscribe_mediainfo = MagicMock(return_value=MagicMock())
+        cloud = MagicMock(_sync_handler=handler)
+        cloud._library_episodes = MagicMock(return_value=list(library))
+        module = MagicMock(SubscribeOper=MagicMock(return_value=oper))
+        patches = [
+            unittest.mock.patch.dict("sys.modules", {"app.db.subscribe_oper": module}),
+            unittest.mock.patch.object(plugin, "_cloud_plugin", return_value=cloud),
+            unittest.mock.patch.object(plugin, "_organized_episodes",
+                                       return_value=list(organized)),
+            unittest.mock.patch.object(plugin, "_media_type",
+                                       return_value=csp.MediaType.TV),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        plugin._reconcile_subscribe_notes()
+        return oper
+
+    def test_missing_episode_filled(self):
+        oper = self._run([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12], organized=[11, 12],
+                         library=[1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+        oper.update.assert_called_once()
+        args = oper.update.call_args[0]
+        self.assertEqual(args[0], 66)
+        self.assertEqual(args[1]["note"], list(range(1, 13)))
+
+    def test_never_shrinks(self):
+        oper = self._run([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], organized=[],
+                         library=[1, 2, 3])
+        oper.update.assert_not_called()
+
+    def test_out_of_range_dropped(self):
+        oper = self._run([1, 2], organized=[13], library=[], total=12)
+        oper.update.assert_not_called()
+
+    def test_switch_off_does_nothing(self):
+        plugin = csp.CloudSubscribePatch()
+        plugin._enabled = True
+        plugin._dry_run = False
+        plugin._reconcile_notes = False
+        with unittest.mock.patch.dict("sys.modules", {"app.db.subscribe_oper": MagicMock()}):
+            plugin._reconcile_subscribe_notes()

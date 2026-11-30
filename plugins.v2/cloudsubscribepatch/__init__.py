@@ -210,7 +210,7 @@ class CloudSubscribePatch(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
     # 插件版本
-    plugin_version = "1.1.38"
+    plugin_version = "1.1.39"
     # 插件作者
     plugin_author = "Zlmetal"
     # 作者主页
@@ -238,6 +238,7 @@ class CloudSubscribePatch(_PluginBase):
     # 缺集自动解锁：网盘里能补上缺集的只有需积分解锁的资源时，
     # 窗口内直接花一次积分解锁＋转存，不必傻等 PT 首发（PT 往往没有新集）
     _auto_unlock_missing: bool = True
+    _reconcile_notes: bool = True
     # 批量订阅闸：同一时刻最多几条即时转存在跑，两条之间隔几秒
     _instant_max_concurrent: int = 1
     _instant_gate_interval: int = 20
@@ -298,6 +299,7 @@ class CloudSubscribePatch(_PluginBase):
         self._prefer_stable_links = bool(config.get("prefer_stable_links", True))
         self._instant_search = bool(config.get("instant_search", True))
         self._auto_unlock_missing = bool(config.get("auto_unlock_missing", True))
+        self._reconcile_notes = bool(config.get("reconcile_notes", True))
         # 重载插件时把闸复位，别把上一轮的停止标记留着
         self._gate_stopped = False
         self._gate_holders.clear()
@@ -666,6 +668,17 @@ class CloudSubscribePatch(_PluginBase):
                                                     "PT 常常压根没有新集，干等到期只会空手回归。",
                                             "persistent-hint": True,
                                         },
+                                    },
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "reconcile_notes",
+                                            "label": "订阅进度不准时自动校正",
+                                            "hint": "MP 判订阅完不完成只看订阅里的集数记录。集数被记错、或媒体服务器"
+                                                    "扫库慢导致少记一集时，文件全在库里也永远判不完整。开启后按整理"
+                                                    "历史把缺的集补回去（只补不退）。",
+                                            "persistent-hint": True,
+                                        },
                                     }
                                 ],
                             },
@@ -823,6 +836,7 @@ class CloudSubscribePatch(_PluginBase):
             "prefer_stable_links": True,
             "instant_search": True,
             "auto_unlock_missing": True,
+            "reconcile_notes": True,
             "instant_max_concurrent": 1,
             "instant_gate_interval": 20,
             "offline_enabled": True,
@@ -1596,6 +1610,61 @@ class CloudSubscribePatch(_PluginBase):
     # ------------------------------------------------------------------
     # 巡检
     # ------------------------------------------------------------------
+    def _reconcile_subscribe_notes(self) -> None:
+        """把订阅的进度（note）跟真实入库情况对齐。
+
+        MoviePilot 判订阅完不完成只看 note。note 少记一集（比如集数被记错、
+        或上游从来没写），文件全都在库里也永远判不完整，订阅就一直挂着。
+        这里按「整理历史里 move 过的集 + 媒体库索引」把缺的补回去。
+        只补不退：索引扫库滞后少认几集时，也不会把 note 里的集删掉。
+        """
+        if not self._reconcile_notes or self._dry_run:
+            return
+        try:
+            from app.db.subscribe_oper import SubscribeOper
+            subscribes = SubscribeOper().list("R") or []
+        except Exception as error:
+            logger.debug(f"【网盘订阅智能下载补丁】读订阅列表失败：{error}")
+            return
+        cloud = self._cloud_plugin()
+        for subscribe in subscribes:
+            try:
+                if self._media_type(getattr(subscribe, "type", None)) != MediaType.TV:
+                    continue
+                total = int(getattr(subscribe, "total_episode", 0) or 0)
+                if total <= 0:
+                    continue
+                season = int(getattr(subscribe, "season", 0) or 1)
+                start = max(1, int(getattr(subscribe, "start_episode", 1) or 1))
+                expected = set(range(start, total + 1))
+                known = set(self._organized_episodes(subscribe, season))
+                handler = getattr(cloud, "_sync_handler", None) if cloud else None
+                if handler:
+                    try:
+                        mediainfo = handler._subscribe_mediainfo(subscribe, MediaType.TV)
+                        for value in cloud._library_episodes(mediainfo, season) or []:
+                            if str(value).isdigit() and int(value) > 0:
+                                known.add(int(value))
+                    except Exception:
+                        pass
+                known &= expected
+                current = {
+                    int(item) for item in (getattr(subscribe, "note", None) or [])
+                    if str(item).isdigit()
+                }
+                merged = sorted((current | known) & expected)
+                if merged == sorted(current) or not merged:
+                    continue
+                SubscribeOper().update(subscribe.id, {"note": merged})
+                logger.info(
+                    f"【网盘订阅智能下载补丁】{getattr(subscribe, 'name', subscribe.id)} "
+                    f"订阅进度已校正：{sorted(current)} → {merged}"
+                )
+            except Exception as error:
+                logger.debug(
+                    f"【网盘订阅智能下载补丁】校正订阅进度失败：{error}"
+                )
+
     def _monitor_once(self):
         if not self._enabled:
             return
@@ -1603,6 +1672,12 @@ class CloudSubscribePatch(_PluginBase):
         with self._lock:
             keys = list(self._windows.keys())
             has_offline = bool(self._offline_tasks)
+        # 没有窗口也要跑一次进度校正：文件早入库了、订阅却因为 note 少一集
+        # 一直挂着的情况，靠窗口逻辑永远轮不到
+        try:
+            self._reconcile_subscribe_notes()
+        except Exception as error:
+            logger.error(f"【网盘订阅智能下载补丁】校正订阅进度出错：{error}")
         if not keys and not has_offline:
             return
         if not cloud:
