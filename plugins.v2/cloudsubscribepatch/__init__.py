@@ -210,7 +210,7 @@ class CloudSubscribePatch(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
     # 插件版本
-    plugin_version = "1.1.33"
+    plugin_version = "1.1.34"
     # 插件作者
     plugin_author = "Zlmetal"
     # 作者主页
@@ -2620,6 +2620,9 @@ class CloudSubscribePatch(_PluginBase):
         except Exception as error:
             logger.debug(f"【网盘订阅智能下载补丁】列媒体库目录失败：{error}")
             return False
+        logger.info(
+            f"【网盘订阅智能下载补丁】媒体库实盘判定：目录 {cloud_dir} 下 {len(files)} 个文件，找第 {episode} 集"
+        )
         for item in files:
             name = str(getattr(item, "name", "") or "")
             if self._episode_from_name(name) == episode:
