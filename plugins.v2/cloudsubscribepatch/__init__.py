@@ -1752,14 +1752,17 @@ class CloudSubscribePatch(_PluginBase):
             self._offline_enabled
             and self._is_offline_link(str((best.get("resource") or {}).get("url") or ""))
         )
+        # 已就绪的离线候选不看 improved：它上轮可能已经是 best 了，
+        # 而「已是 best」恰恰说明该提交；重复提交由 `_submit_best` 里的
+        # submitting_at 去重兜住（2 小时内不会重复发）。
+        # 需解锁/需领取的仍要求 improved，避免每轮重复去解锁花积分。
+        unlockable = bool(best.get("need_unlock") or best.get("need_access"))
         if (
             self._auto_unlock_missing
-            and improved
             and missing
             and (
-                best.get("need_unlock")
-                or best.get("need_access")
-                or ready_offline
+                (unlockable and improved)
+                or (ready_offline and not unlockable)
             )
         ):
             points = self._as_int(best.get("unlock_points"), 0)

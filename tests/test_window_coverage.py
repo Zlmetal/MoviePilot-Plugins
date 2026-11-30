@@ -284,3 +284,13 @@ class ReadyOfflineAutoSubmitTest(unittest.TestCase):
         self.plugin._search_cloud = lambda _c, _s, _w: [candidate]
         self.plugin._scan_candidates(self._window(), MagicMock())
         self.plugin._submit_best.assert_not_called()
+
+    def test_ready_offline_submits_even_when_unchanged(self):
+        """best 一直是同一条（improved=False）也必须提交，不能永远干等。"""
+        candidate = make_candidate("缺集 11", 85, tier=1.5, url=self.ed2k)
+        window = self._window()
+        window["best"] = candidate
+        window["ranked"] = [candidate]
+        self.plugin._search_cloud = lambda _c, _s, _w: [candidate]
+        self.plugin._scan_candidates(window, MagicMock())
+        self.plugin._submit_best.assert_called_once()
