@@ -132,6 +132,15 @@ _OFFLINE_POLL_SLOW_SECONDS = 10 * 60
 _OFFLINE_GIVE_UP_SECONDS = 6 * 60 * 60
 # 离线任务的持久化 key（重启后继续等，不重复提交）
 _OFFLINE_TASKS_KEY = "offline_tasks"
+# 离线失败黑名单：按 info_hash 记住「这条链 115 拉不动/提交过但卡死」的
+# 候选。没有它的话，6 小时超时放弃后下一轮搜索又选回同一候选，死循环。
+_OFFLINE_FAILED_KEY = "offline_failed"
+_OFFLINE_BLACKLIST_TTL = 24 * 60 * 60
+# 115 离线任务超过这么久还是 0%，判定卡死（冷门磁力没源时一直卡着）
+_OFFLINE_STALL_SECONDS = 60 * 60
+# 提交时任务列表里已存在同 hash 任务：只有创建时间在这么久以内的才算
+# 「刚提交、正在下」，更早的旧任务视为卡死，不再重复提交。
+_OFFLINE_EXISTING_GRACE_SECONDS = 30 * 60
 
 # 提交后确认：网盘订阅助手的 start_selected_resources 只是把候选塞进队列就
 # 返回 success，真正的转存失败（分享在提交瞬间被人取消）发生在几十秒之后。
@@ -265,7 +274,7 @@ class CloudSubscribePatch(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
     # 插件版本
-    plugin_version = "1.1.42"
+    plugin_version = "1.1.43"
     # 插件作者
     plugin_author = "Zlmetal"
     # 作者主页
@@ -319,6 +328,8 @@ class CloudSubscribePatch(_PluginBase):
         self._instant_tasks: Dict[str, Dict[str, Any]] = {}
         # 在等的离线任务：pending_key -> 任务上下文（重启后从持久化恢复）
         self._offline_tasks: Dict[str, Dict[str, Any]] = {}
+        # 离线失败黑名单：info_hash -> {reason, until, ...}
+        self._offline_failed: Dict[str, Dict[str, Any]] = {}
         # 批量订阅闸的运行时状态（只存内存）：
         # _gate_holders 是当前占着槽位的订阅，_gate_last_finish 是最近一条释放的时刻
         self._gate_condition = threading.Condition()
@@ -379,6 +390,13 @@ class CloudSubscribePatch(_PluginBase):
         saved = self.get_data(_DATA_KEY)
         released = self.get_data(_RELEASED_KEY)
         pending_offline = self.get_data(_OFFLINE_TASKS_KEY)
+        failed_offline = self.get_data(_OFFLINE_FAILED_KEY)
+        if isinstance(failed_offline, dict):
+            _now_failed = time.time()
+            failed_offline = {
+                str(k).upper(): v for k, v in failed_offline.items()
+                if isinstance(v, dict) and float(v.get("until") or 0) > _now_failed
+            }
         if isinstance(pending_offline, dict):
             for item in pending_offline.values():
                 if isinstance(item, dict) and not item.get("file_name"):
@@ -399,6 +417,9 @@ class CloudSubscribePatch(_PluginBase):
             self._windows = dict(saved) if isinstance(saved, dict) else {}
             self._offline_tasks = (
                 dict(pending_offline) if isinstance(pending_offline, dict) else {}
+            )
+            self._offline_failed = (
+                dict(failed_offline) if isinstance(failed_offline, dict) else {}
             )
             self._released = (
                 {str(k): float(v) for k, v in released.items() if v}
@@ -1042,6 +1063,7 @@ class CloudSubscribePatch(_PluginBase):
                     "offline_enabled": self._offline_enabled,
                     "offline_staging_path": self._offline_staging_path,
                     "offline_tasks": list(self._offline_tasks.values()),
+                    "offline_failed": list(self._offline_failed.values()),
                     "event_trace": list(self._event_trace),
                     "windows": list(self._windows.values()),
                 },
@@ -2294,6 +2316,14 @@ class CloudSubscribePatch(_PluginBase):
                                 return
                             failures.append(f"{best.get('title')}：{detail}")
                             continue
+                        blocked = self._offline_blocked_reason(url) if url else ""
+                        if blocked:
+                            logger.info(
+                                f"【网盘订阅智能下载补丁】{name} 第 {index + 1} 名离线链接"
+                                f"在黑名单里（{blocked}），跳过：{best.get('title')}"
+                            )
+                            failures.append(f"{best.get('title')}：离线此前失败（{blocked}）")
+                            continue
                         # 磁力/电驴：不交给上游同步链，直接进 115 离线下载，
                         # 先落到本插件的中转目录，由本插件自己轮询、
                         # 下完搬到上游保存目录，再补一条 MP 下载历史。
@@ -2536,6 +2566,79 @@ class CloudSubscribePatch(_PluginBase):
                 return service
         return None
 
+    def _offline_tasks_service(self, cloud: Any) -> Optional[Any]:
+        """取上游的 115 离线任务查询/删除能力（`OfflineTaskOperations`）。"""
+        handler = getattr(cloud, "_sync_handler", None)
+        for holder in (handler, cloud):
+            if not holder:
+                continue
+            candidate = getattr(holder, "_offline_tasks", None)
+            if candidate and callable(getattr(candidate, "get_offline_task_list_snapshot", None)):
+                return candidate
+        return None
+
+    def _offline_blocked_reason(self, url: str) -> str:
+        """这条离线链接是否在黑名单里；在就返回原因，不在返回空串。"""
+        digest = self._offline_hash(url)
+        if not digest:
+            return ""
+        now = time.time()
+        with self._lock:
+            item = self._offline_failed.get(digest)
+            if not item:
+                return ""
+            if float(item.get("until") or 0) <= now:
+                self._offline_failed.pop(digest, None)
+                self._persist()
+                return ""
+            return str(item.get("reason") or "此前离线下载失败过")
+
+    def _block_offline(
+            self, url: str, title: str, reason: str, cloud: Any = None
+    ) -> None:
+        """把一条离线链接拉黑（按 info_hash，持久化），并同步告诉上游。"""
+        digest = self._offline_hash(url)
+        if not digest:
+            return
+        now = time.time()
+        with self._lock:
+            self._offline_failed[digest] = {
+                "hash": digest,
+                "url": str(url)[:300],
+                "title": title,
+                "reason": reason,
+                "until": now + _OFFLINE_BLACKLIST_TTL,
+            }
+            self._persist()
+        logger.info(
+            f"【网盘订阅智能下载补丁】离线资源加入黑名单"
+            f"（{_OFFLINE_BLACKLIST_TTL // 3600} 小时）：{title}，原因：{reason}"
+        )
+        if cloud is None:
+            try:
+                cloud = self._cloud_plugin()
+            except Exception:  # noqa: BLE001
+                cloud = None
+        handler = getattr(cloud, "_sync_handler", None) if cloud else None
+        adder = getattr(handler, "_add_offline_blacklist", None) if handler else None
+        if callable(adder):
+            try:
+                adder(url, reason)
+            except Exception as error:  # noqa: BLE001
+                logger.debug(f"【网盘订阅智能下载补丁】写入上游离线黑名单失败：{error}")
+
+    @staticmethod
+    def _delete_offline_task(tasks_service: Any, digest: str) -> None:
+        """删掉 115 上一条卡死的离线任务（失败不影响流程）。"""
+        deleter = getattr(tasks_service, "delete_offline_task", None) if tasks_service else None
+        if not callable(deleter) or not digest:
+            return
+        try:
+            deleter(digest)
+            logger.info(f"【网盘订阅智能下载补丁】已删除 115 上卡死的离线任务：{digest}")
+        except Exception as error:  # noqa: BLE001
+            logger.debug(f"【网盘订阅智能下载补丁】删除 115 离线任务失败：{error}")
+
     @staticmethod
     def _offline_hash(url: str) -> str:
         """取磁力/电驴链接的 info_hash，统一大写十六进制。
@@ -2622,6 +2725,10 @@ class CloudSubscribePatch(_PluginBase):
         if not self._is_offline_link(url):
             return False, "拿到的是网盘分享链接，不是离线链接"
         title = str(best.get("title") or "").strip()
+        # 失败/卡死的链接不再重复提交（上游把「任务已存在」当成功，提交了也是白搭）
+        blocked = self._offline_blocked_reason(url)
+        if blocked:
+            return False, f"此前离线失败过，已跳过（{blocked}）"
         staging = self._offline_staging_path or self._offline_upstream_path(cloud)
         # 一条候选常常带着一整串 ed2k（dian115 的离线型分享就按集拼换行），
         # 必须逐条提交：整块塞进去上游拿全文去 fullmatch 正则，必然判格式无效。
@@ -2630,6 +2737,50 @@ class CloudSubscribePatch(_PluginBase):
             return False, "候选没有可用的离线链接"
         accepted: List[str] = []
         rejections: List[str] = []
+        # 115 对「同 hash 任务已存在」直接当成功跳过（上游 add_offline_downloads_batch
+        # 把 existing_hashes 记进 success_hashes），所以重新订阅后选中同一个卡死
+        # 磁力会拿到一个假成功——任务在 115 上还是那条 0% 老任务。这里先查一遍
+        # 现有任务：同 hash 且创建时间早于本次提交（超过宽限期）或 0% 卡住的，
+        # 直接判卡死、拉黑并删任务，不再提交。
+        tasks_service = self._offline_tasks_service(cloud)
+        snapshot = {}
+        if tasks_service:
+            try:
+                snapshot = tasks_service.get_offline_task_list_snapshot(force=True) or {}
+            except Exception as error:
+                logger.debug(f"【网盘订阅智能下载补丁】查离线任务列表失败：{error}")
+        task_items = snapshot.get("tasks") if isinstance(snapshot, dict) else None
+        if not isinstance(task_items, (list, tuple)):
+            task_items = []
+        existing_tasks = {
+            str(item.get("id") or "").upper(): item
+            for item in task_items
+            if isinstance(item, dict) and item.get("id")
+        }
+        now_probe = time.time()
+        for link in list(links):
+            digest = self._offline_hash(link)
+            existing = existing_tasks.get(digest) if digest else None
+            if not existing:
+                continue
+            add_time = float(existing.get("add_time") or 0)
+            percent = float(existing.get("percent") or 0)
+            completed = bool(existing.get("completed"))
+            if completed:
+                continue
+            # 已存在且还没下完：只要不是刚提交的（超过宽限期），一律算卡死——
+            # 正常任务 30 分钟内总该有进度，超过就是拖不动
+            stale = add_time > 0 and now_probe - add_time > _OFFLINE_EXISTING_GRACE_SECONDS
+            if stale:
+                reason = (
+                    f"115 上同一条离线任务仍是 {percent:g}%（已存在 "
+                    f"{(now_probe - add_time) / 3600:.1f} 小时），判为卡死"
+                )
+                self._block_offline(link, title, reason, cloud)
+                self._delete_offline_task(tasks_service, digest)
+                links = [item for item in links if self._offline_hash(item) != digest]
+        if not links:
+            return False, "链接在 115 上已卡死，已拉黑（24 小时内不再重试）"
         for link in links:
             try:
                 # 平台文件名只对单文件 ed2k 有意义；磁力是整包，交给网盘自己命名
@@ -2731,7 +2882,9 @@ class CloudSubscribePatch(_PluginBase):
         tasks: List[Dict[str, Any]] = []
         if tasks_service:
             snapshot = tasks_service.get_offline_task_list_snapshot(force=True) or {}
-            tasks = [dict(item) for item in (snapshot.get("tasks") or [])]
+            raw_tasks = snapshot.get("tasks") if isinstance(snapshot, dict) else None
+            if isinstance(raw_tasks, (list, tuple)):
+                tasks = [dict(item) for item in raw_tasks if isinstance(item, dict)]
         for item in tasks:
             if digest and str(item.get("id") or "").upper() == digest:
                 task = item
@@ -2771,15 +2924,37 @@ class CloudSubscribePatch(_PluginBase):
                 f"【网盘订阅智能下载补丁】离线任务失败，放弃：{title}"
                 f"（{task.get('status_text') or '下载失败'}）"
             )
+            self._block_offline(
+                str(record.get("url") or ""), str(title or ""),
+                f"115 离线下载失败（{task.get('status_text') or '下载失败'}）", cloud,
+            )
             self._drop_offline(key, notify_text=(
                 f"{record.get('name')}\n离线资源：{title}\n"
                 f"结果：115 离线下载失败（{task.get('status_text') or '下载失败'}），已放弃"
             ))
             return
         if not task.get("completed"):
-            percent = task.get("percent") or 0
+            percent = float(task.get("percent") or 0)
+            add_time = float(task.get("add_time") or 0)
+            now_ts = time.time()
+            # 0% 不动、任务又早于本次提交超过阈值 → 判卡死：拉黑并删任务，
+            # 否则 6 小时超时后会再选回同一候选、再吃一次「任务已存在」的假成功
+            if percent <= 0 and add_time > 0 and now_ts - add_time >= _OFFLINE_STALL_SECONDS:
+                reason = (
+                    f"115 离线任务卡在 0%（已 {(now_ts - add_time) / 3600:.1f} 小时）"
+                )
+                logger.info(
+                    f"【网盘订阅智能下载补丁】离线任务卡死，拉黑并删除：{title}（{reason}）"
+                )
+                self._block_offline(str(record.get("url") or ""), str(title or ""), reason, cloud)
+                self._delete_offline_task(tasks_service, digest)
+                self._drop_offline(key, notify_text=(
+                    f"{record.get('name')}\n离线资源：{title}\n"
+                    f"结果：{reason}，已放弃并拉黑（24 小时内不再选它）"
+                ))
+                return
             logger.debug(
-                f"【网盘订阅智能下载补丁】离线任务进度：{title} {percent}%"
+                f"【网盘订阅智能下载补丁】离线任务进度：{title} {percent:g}%"
             )
             self._reschedule_offline(key, record, now=None)
             return
@@ -3410,6 +3585,10 @@ class CloudSubscribePatch(_PluginBase):
             logger.info(
                 f"【网盘订阅智能下载补丁】离线任务超时放弃：{record.get('title')}"
             )
+            reason = f"离线下载超过 {_OFFLINE_GIVE_UP_SECONDS // 3600} 小时仍未完成"
+            self._block_offline(
+                str(record.get("url") or ""), str(record.get("title") or ""), reason,
+            )
             self._drop_offline(key, notify_text=(
                 f"{record.get('name')}\n离线资源：{record.get('title')}\n"
                 f"结果：离线下载超过 {_OFFLINE_GIVE_UP_SECONDS // 3600} 小时仍未完成，已放弃"
@@ -3888,6 +4067,10 @@ class CloudSubscribePatch(_PluginBase):
         deferred = self._is_deferred_candidate(item)
         if not url and not unlock and not claim and not deferred:
             return None
+        # 已确认离线失败/卡死的链接（黑名单）不再进候选；待解锁/待领取的
+        # 候选此刻还没链接，等解锁拿到 url 后在提交前再查黑名单。
+        if url and self._offline_blocked_reason(url):
+            return None
         # 未解锁资源：只在允许解锁时才进候选，且不超过积分上限
         if unlock or claim:
             if not self._allow_unlock:
@@ -4119,10 +4302,12 @@ class CloudSubscribePatch(_PluginBase):
             snapshot[key] = value
         released = {key: float(until) for key, until in self._released.items()}
         offline = {key: dict(item) for key, item in self._offline_tasks.items()}
+        failed = {key: dict(item) for key, item in self._offline_failed.items()}
         try:
             self.save_data(_DATA_KEY, snapshot)
             self.save_data(_RELEASED_KEY, released)
             self.save_data(_OFFLINE_TASKS_KEY, offline)
+            self.save_data(_OFFLINE_FAILED_KEY, failed)
         except Exception as error:
             logger.debug(f"【网盘订阅智能下载补丁】持久化等待窗口失败：{error}")
 
