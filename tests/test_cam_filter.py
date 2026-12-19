@@ -7,6 +7,8 @@
 运行：python3 -m unittest tests.test_cam_filter -v
 """
 
+import sys
+import types
 import unittest
 
 from tests.test_instant_search import csp
@@ -98,3 +100,96 @@ class ScoreCamFilterTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _FakeSearchHandler:
+    def _prepare_source_results(self, results, source, *args, **kwargs):
+        return list(results)
+
+
+class UpstreamSearchCamPatchTest(unittest.TestCase):
+    """上游 CloudSubscribe 自己搜到的候选也要过滤（套在 SearchHandler 结果出口上）。"""
+
+    def setUp(self):
+        self.plugin = csp.CloudSubscribePatch()
+        self.plugin._enabled = True
+        self.plugin._exclude_cam = True
+        self.plugin._search_cam_patch = True
+        self.module = types.ModuleType(
+            "app.plugins.cloudsubscribe.handlers.search.service"
+        )
+        self.handler_cls = type("SearchHandler", (_FakeSearchHandler,), {})
+        self.module.SearchHandler = self.handler_cls
+        sys.modules[self.module.__name__] = self.module
+        parent = sys.modules.get("app.plugins.cloudsubscribe.handlers.search")
+        if parent is None:
+            parent = types.ModuleType("app.plugins.cloudsubscribe.handlers.search")
+            sys.modules[parent.__name__] = parent
+        parent.service = self.module
+
+    def tearDown(self):
+        self.plugin._restore_search_cam_patch()
+        sys.modules.pop(self.module.__name__, None)
+
+    def _call(self, items):
+        return self.handler_cls()._prepare_source_results(items, "dian115")
+
+    def test_cam_dropped_from_upstream_results(self):
+        self.plugin._apply_search_cam_patch()
+        items = [
+            {"title": "抢版", "url": "https://115.com/s/a"},
+            {"title": "Avengers.Doomsday.2026.1080p.HDTS", "url": "https://115.com/s/b"},
+            {"title": "复仇者联盟5 4K WEB-DL", "url": "https://115.com/s/c"},
+        ]
+        kept = self._call(items)
+        self.assertEqual([i["title"] for i in kept], ["复仇者联盟5 4K WEB-DL"])
+        self.assertTrue(self.plugin._search_cam_patched())
+
+    def test_cam_in_description_or_file_name_dropped(self):
+        self.plugin._apply_search_cam_patch()
+        items = [
+            {"title": "复仇者联盟5", "description": "TC 抢先版"},
+            {"title": "复仇者联盟5", "file_name": "Movie.2026.TELESYNC.mkv"},
+            {"title": "复仇者联盟5", "description": "4K HDR DTS-HD"},
+        ]
+        kept = self._call(items)
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["description"], "4K HDR DTS-HD")
+
+    def test_disable_turns_off_filter_but_keeps_wrapper(self):
+        self.plugin._apply_search_cam_patch()
+        patched = self.handler_cls._prepare_source_results
+        self.plugin._restore_search_cam_patch()
+        self.assertIs(self.handler_cls._prepare_source_results, patched)
+        items = [{"title": "抢版"}, {"title": "正常 4K"}]
+        self.assertEqual(len(self._call(items)), 2)
+
+    def test_apply_is_idempotent(self):
+        self.plugin._apply_search_cam_patch()
+        first = self.handler_cls._prepare_source_results
+        self.plugin._apply_search_cam_patch()
+        self.assertIs(self.handler_cls._prepare_source_results, first)
+
+    def test_reload_reapplies_to_new_class(self):
+        self.plugin._apply_search_cam_patch()
+        new_cls = type("SearchHandler", (_FakeSearchHandler,), {})
+        self.module.SearchHandler = new_cls
+        event = types.SimpleNamespace(
+            event_data={"plugin_id": "CloudSubscribe"}
+        )
+        self.plugin.on_plugin_reload(event)
+        self.assertTrue(getattr(new_cls._prepare_source_results, csp._SEARCH_CAM_PATCH_FLAG, False))
+        kept = new_cls()._prepare_source_results([{"title": "抢版"}], "dian115")
+        self.assertEqual(kept, [])
+
+    def test_reload_of_other_plugin_ignored(self):
+        event = types.SimpleNamespace(event_data={"plugin_id": "OtherPlugin"})
+        self.plugin.on_plugin_reload(event)
+        self.assertFalse(
+            getattr(self.handler_cls._prepare_source_results, csp._SEARCH_CAM_PATCH_FLAG, False)
+        )
+
+    def test_filter_only_touches_lists(self):
+        self.assertIsNone(csp._filter_cam_results(None))
+        self.assertEqual(csp._filter_cam_results({"x": 1}), {"x": 1})
+

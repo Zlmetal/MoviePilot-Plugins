@@ -74,7 +74,10 @@ def install_stubs():
         ChainEventType=type("ChainEventType", (), {
             "ResourceDownload": "chain.resource_download",
         }),
-        EventType=type("EventType", (), {"SubscribeAdded": "subscribe.added"}),
+        EventType=type("EventType", (), {
+            "SubscribeAdded": "subscribe.added",
+            "PluginReload": "plugin.reload",
+        }),
         MediaType=type("MediaType", (), {
             "MOVIE": _Member("movie"),
             "TV": _Member("tv"),

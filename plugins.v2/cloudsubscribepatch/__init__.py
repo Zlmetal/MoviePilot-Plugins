@@ -122,6 +122,13 @@ _DW_MEDIA_DIR_PATCH_FLAG = "__csp_media_dir_patched__"
 _MEDIA_DIR_CATEGORY_CONF: Any = None
 _ORIGINAL_GET_DIR: Any = None
 _GET_DIR_PATCHED: bool = False
+
+# 上游 CloudSubscribe 自己搜到的候选（它自己的定时同步、读缓存、转存直连）
+# 不经过本插件 _score_candidate，枪版过滤必须也套在上游的结果出口上。
+# 这里给 SearchHandler._prepare_source_results 包一层，在返回前剔除枪版。
+_SEARCH_CAM_PATCH_FLAG = "__csp_search_cam_patched__"
+_SEARCH_CAM_PATCH_ORIGINAL = "__csp_search_cam_original__"
+_SEARCH_CAM_PATCH_ENABLED = "__csp_search_cam_enabled__"
 # 离线任务轮询：前 30 分钟每 2 分钟看一次，之后每 10 分钟，
 # 超过上限就放弃（默认 6 小时），免得一条死链占着中转目录不放。
 _OFFLINE_POLL_FAST_SECONDS = 2 * 60
@@ -271,6 +278,51 @@ def _with_category_folders(conf: Any) -> Any:
         return conf
 
 
+def _search_cam_fields(result: Any) -> str:
+    """把候选里可能带枪版标记的文字拼起来（标题 / 描述 / 文件名）。"""
+    if not isinstance(result, dict):
+        return ""
+    parts: List[str] = []
+    for key in ("title", "name", "description", "file_name", "filename"):
+        value = result.get(key)
+        if value:
+            parts.append(str(value))
+    provider = result.get("provider_data")
+    if isinstance(provider, dict):
+        for key in ("title", "description", "file_name", "name"):
+            value = provider.get(key)
+            if value:
+                parts.append(str(value))
+    return " ".join(parts)
+
+
+def _filter_cam_results(results: Any) -> Any:
+    """剔除标题/描述命中枪版正则的候选；非列表原样返回。"""
+    if not isinstance(results, list):
+        return results
+    kept: List[Any] = []
+    dropped: List[str] = []
+    for item in results:
+        text = _search_cam_fields(item)
+        if text and _is_cam_title_text(text):
+            title = str((item or {}).get("title") or (item or {}).get("name") or "") if isinstance(item, dict) else ""
+            dropped.append(title or text[:60])
+            continue
+        kept.append(item)
+    if dropped:
+        logger.info(
+            "【网盘订阅智能下载补丁】上游搜索结果剔除 %d 条枪版/抢先版候选：%s",
+            len(dropped),
+            "；".join(dropped[:5]),
+        )
+    return kept
+
+
+def _is_cam_title_text(text: Any) -> bool:
+    return bool(_RE_CAM.search(str(text or "")))
+
+
+
 class CloudSubscribePatch(_PluginBase):
     """网盘订阅助手 · 智能下载策略补丁。"""
 
@@ -284,7 +336,7 @@ class CloudSubscribePatch(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
     # 插件版本
-    plugin_version = "1.1.44"
+    plugin_version = "1.1.45"
     # 插件作者
     plugin_author = "Zlmetal"
     # 作者主页
@@ -322,6 +374,7 @@ class CloudSubscribePatch(_PluginBase):
     _offline_staging_path: str = ""
     # 修正上游挑媒体库目录的方式：排在前面的本地目录会把分类层弄丢
     _fix_media_dir: bool = True
+    _search_cam_patch: bool = True
 
     def __init__(self):
         super().__init__()
@@ -466,6 +519,16 @@ class CloudSubscribePatch(_PluginBase):
         else:
             self._restore_media_dir_patch()
 
+        # 上游搜索结果出口的枪版过滤：开关打开就挂上，否则还原
+        self._search_cam_patch = bool(config.get("search_cam_patch", True))
+        if self._enabled and self._exclude_cam and self._search_cam_patch:
+            try:
+                self._apply_search_cam_patch()
+            except Exception as error:  # noqa: BLE001
+                logger.debug(f"【网盘订阅智能下载补丁】挂上游枪版过滤失败：{error}")
+        else:
+            self._restore_search_cam_patch()
+
     def get_state(self) -> bool:
         return bool(self._enabled)
 
@@ -477,6 +540,7 @@ class CloudSubscribePatch(_PluginBase):
             self._gate_condition.notify_all()
         # 插件停用就摘掉目录补丁，别把改动留给别的插件
         self._restore_media_dir_patch()
+        self._restore_search_cam_patch()
         logger.debug("【网盘订阅智能下载补丁】服务停止")
 
     # ------------------------------------------------------------------
@@ -1089,6 +1153,11 @@ class CloudSubscribePatch(_PluginBase):
                     "wait_hours": self._wait_hours,
                     "prefer_stable_links": self._prefer_stable_links,
                     "instant_search": self._instant_search,
+                    "exclude_cam": self._exclude_cam,
+                    "search_cam_patch": {
+                        "enabled": bool(self._search_cam_patch),
+                        "patched": bool(self._search_cam_patched()),
+                    },
                     "instant_max_concurrent": self._instant_max_concurrent,
                     "instant_gate_interval": self._instant_gate_interval,
                     "gate_holders": sorted(self._gate_holders),
@@ -1436,6 +1505,23 @@ class CloudSubscribePatch(_PluginBase):
             self._handle_subscribe_added(sid)
         except Exception as error:
             logger.error(f"【网盘订阅智能下载补丁】处理新增订阅事件异常：{error}")
+
+    @eventmanager.register(EventType.PluginReload)
+    def on_plugin_reload(self, event: Event) -> None:
+        """上游插件被重载时，它的模块/类会被重新导入，枪版过滤要重新挂。"""
+        try:
+            data = getattr(event, "event_data", None) or {}
+            pid = str(data.get("plugin_id") or "").strip().lower()
+            if pid and pid not in {"cloudsubscribe", "cloudsubscribepatch"}:
+                return
+            if pid == "cloudsubscribepatch":
+                return
+            if self._enabled and self._exclude_cam and self._search_cam_patch:
+                # 上游模块重载后可能换成新类，这里按新类重新套一层（幂等）
+                self._restore_search_cam_patch()
+                self._apply_search_cam_patch()
+        except Exception as error:  # noqa: BLE001
+            logger.debug(f"【网盘订阅智能下载补丁】处理插件重载事件失败：{error}")
 
     def _trace(self, stage: str, **extra: Any) -> None:
         """记录一条诊断轨迹（只存内存，最多 40 条），/status 可回读。"""
@@ -1927,6 +2013,12 @@ class CloudSubscribePatch(_PluginBase):
                 self._apply_media_dir_patch(cloud)
             except Exception as error:  # noqa: BLE001
                 logger.debug(f"【网盘订阅智能下载补丁】刷新目录修正失败：{error}")
+        if self._enabled and self._exclude_cam and self._search_cam_patch:
+            # 上游插件可能被单独重载，补丁掉就重新挂一次（幂等）
+            try:
+                self._apply_search_cam_patch()
+            except Exception as error:  # noqa: BLE001
+                logger.debug(f"【网盘订阅智能下载补丁】刷新上游枪版过滤失败：{error}")
         with self._lock:
             keys = list(self._windows.keys())
             has_offline = bool(self._offline_tasks)
@@ -4286,6 +4378,75 @@ class CloudSubscribePatch(_PluginBase):
         _ORIGINAL_GET_DIR = None
         _GET_DIR_PATCHED = False
         _MEDIA_DIR_CATEGORY_CONF = None
+
+    # ------------------------------------------------------------------
+    # 上游搜索结果出口的枪版过滤
+    # ------------------------------------------------------------------
+    def _apply_search_cam_patch(self) -> None:
+        """给上游 SearchHandler._prepare_source_results 包一层，返回前剔除枪版。
+
+        上游同步链自己搜到的候选（含读缓存、直连转存）不经过本插件
+        _score_candidate，只有套在它自己的结果出口上才拦得住。
+        包装层只建一次；开关/重载都只改写原始函数上的 `_ENABLED` 标记，
+        这样即使模块被重新导入、拿到的仍是带标记的包层也不会叠加。
+        """
+        try:
+            from app.plugins.cloudsubscribe.handlers.search.service import (
+                SearchHandler,
+            )
+        except Exception as error:  # noqa: BLE001
+            logger.debug(f"【网盘订阅智能下载补丁】导入上游 SearchHandler 失败：{error}")
+            return
+        current = getattr(SearchHandler, "_prepare_source_results", None)
+        if current is None:
+            return
+        original = getattr(current, _SEARCH_CAM_PATCH_ORIGINAL, current)
+        if getattr(current, _SEARCH_CAM_PATCH_FLAG, False):
+            # 包层已在位：只更新原始函数上的启用标记
+            setattr(original, _SEARCH_CAM_PATCH_ENABLED, True)
+            return
+
+        setattr(original, _SEARCH_CAM_PATCH_ENABLED, True)
+
+        def patched_prepare(handler_self, results=None, *args, **kwargs):  # noqa: ANN001
+            prepared = original(handler_self, results, *args, **kwargs)
+            # 开关挂在原始函数上：还原/重载只改标记，不拆包层
+            if getattr(original, _SEARCH_CAM_PATCH_ENABLED, True):
+                return _filter_cam_results(prepared)
+            return prepared
+
+        setattr(patched_prepare, _SEARCH_CAM_PATCH_FLAG, True)
+        setattr(patched_prepare, _SEARCH_CAM_PATCH_ORIGINAL, original)
+        setattr(patched_prepare, "__name__", getattr(original, "__name__", "_prepare_source_results"))
+        SearchHandler._prepare_source_results = patched_prepare
+        logger.info("【网盘订阅智能下载补丁】已接管上游搜索结果出口：剔除枪版/抢先版候选")
+
+    def _restore_search_cam_patch(self) -> None:
+        """把上游 SearchHandler._prepare_source_results 还原成原始实现。"""
+        try:
+            from app.plugins.cloudsubscribe.handlers.search.service import (
+                SearchHandler,
+            )
+        except Exception:  # noqa: BLE001
+            return
+        current = getattr(SearchHandler, "_prepare_source_results", None)
+        if not getattr(current, _SEARCH_CAM_PATCH_FLAG, False):
+            return
+        original = getattr(current, _SEARCH_CAM_PATCH_ORIGINAL, None)
+        if original is not None:
+            setattr(original, _SEARCH_CAM_PATCH_ENABLED, False)
+            logger.info("【网盘订阅智能下载补丁】已停用上游搜索结果出口的枪版过滤")
+
+    @staticmethod
+    def _search_cam_patched() -> bool:
+        try:
+            from app.plugins.cloudsubscribe.handlers.search.service import (
+                SearchHandler,
+            )
+            current = getattr(SearchHandler, "_prepare_source_results", None)
+            return bool(getattr(current, _SEARCH_CAM_PATCH_FLAG, False))
+        except Exception:  # noqa: BLE001
+            return False
 
     def _cloud_plugin(self) -> Optional[Any]:
         """取「网盘订阅助手」插件实例。"""
