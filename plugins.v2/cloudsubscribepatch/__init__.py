@@ -172,6 +172,16 @@ _RE_REMUX = re.compile(r"REMUX", re.I)
 _RE_ISO = re.compile(r"\.ISO\b", re.I)
 _RE_BLURAY = re.compile(r"(?:^|[\s\[\.\(])(?:BDMV|BLURAY|BLU-RAY)(?:$|[\s\]\.\)])", re.I)
 _RE_WEB = re.compile(r"WEB-?DL|WEBRIP", re.I)
+# 枪版/抢先版：中文常见写法 + 影院偷录的英文标记。
+# 「枪」要带「版/片」才匹配，避免误伤「枪战」这类片名；
+# TS 单独出现太容易误伤（T/S 字母），只认 HDTS/TELESYNC 这类明确写法。
+_RE_CAM = re.compile(
+    r"枪版|抢版|枪片|抢先版|抢先体验|偷拍|盗摄|影院版|院线版"
+    r"|(?<![A-Za-z])("
+    r"CAM|CAMRIP|HDCAM|HDTS|HDTC|TELESYNC|TELECINE|DVDSCR|TC|TS"
+    r")(?![A-Za-z])",
+    re.I,
+)
 
 
 def _local_tags(title: str) -> List[str]:
@@ -274,7 +284,7 @@ class CloudSubscribePatch(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
     # 插件版本
-    plugin_version = "1.1.43"
+    plugin_version = "1.1.44"
     # 插件作者
     plugin_author = "Zlmetal"
     # 作者主页
@@ -293,6 +303,7 @@ class CloudSubscribePatch(_PluginBase):
     _submit_policy: str = "best_at_expiry"
     _exclude_no_chinese_sub: bool = True
     _exclude_dolby_vision: bool = False
+    _exclude_cam: bool = True
     _require_mandarin: bool = False
     _min_resolution: str = "any"
     _notify: bool = True
@@ -356,6 +367,7 @@ class CloudSubscribePatch(_PluginBase):
             config.get("exclude_no_chinese_sub", True)
         )
         self._exclude_dolby_vision = bool(config.get("exclude_dolby_vision"))
+        self._exclude_cam = bool(config.get("exclude_cam", True))
         self._require_mandarin = bool(config.get("require_mandarin"))
         self._min_resolution = str(config.get("min_resolution") or "any").strip()
         if self._min_resolution not in {"any", "1080P", "4K"}:
@@ -658,6 +670,26 @@ class CloudSubscribePatch(_PluginBase):
                                 "props": {"cols": 12, "md": 4},
                                 "content": [
                                     {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "exclude_cam",
+                                            "label": "排除枪版/抢先版",
+                                            "hint": "标题或描述里带枪版、抢版、抢先版、CAM、TC、HDTS、TELESYNC 等字样的资源直接跳过",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
                                         "component": "VSelect",
                                         "props": {
                                             "model": "min_resolution",
@@ -931,6 +963,7 @@ class CloudSubscribePatch(_PluginBase):
             "submit_policy": "best_at_expiry",
             "exclude_no_chinese_sub": True,
             "exclude_dolby_vision": False,
+            "exclude_cam": True,
             "require_mandarin": False,
             "min_resolution": "any",
             "allow_unlock": True,
@@ -4051,6 +4084,11 @@ class CloudSubscribePatch(_PluginBase):
             return False
         return self._check_share_alive(service, url, str(best.get("title") or "")) is False
 
+    @staticmethod
+    def _is_cam_title(text: Any) -> bool:
+        """标题/描述里是否带枪版、抢先版、CAM/TC/HDTS 这类影院偷录标记。"""
+        return bool(_RE_CAM.search(str(text or "")))
+
     def _score_candidate(self, source: str, item: Any) -> Optional[Dict[str, Any]]:
         if not isinstance(item, dict):
             return None
@@ -4085,6 +4123,9 @@ class CloudSubscribePatch(_PluginBase):
         upper_tags = {str(t) for t in tags}
 
         # 排除规则
+        # 枪版/抢先版：标题和描述都过一遍（描述里常带完整文件名）
+        if self._exclude_cam and self._is_cam_title(f"{title} {description}"):
+            return None
         if self._exclude_no_chinese_sub and "无中字" in upper_tags:
             return None
         if self._exclude_dolby_vision and "杜比视界" in upper_tags:
