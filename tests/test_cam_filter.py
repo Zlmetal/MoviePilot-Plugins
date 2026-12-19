@@ -36,6 +36,8 @@ class CamTitleTest(unittest.TestCase):
             "Avengers.Doomsday.2026.HDCAM.720p",
             "Avengers.Doomsday.2026.1080p.HDTS.x264",
             "Avengers.Doomsday.2026.TELESYNC",
+            "➡️《1080pTC》〖 复仇者联盟5 Avengers: Doomsday (2026)〗",
+            "复仇者联盟5 720pTS 中字",
             "复仇者联盟5 TC1080P",
             "Movie.2026.TC.中字",
             "Movie.2026.CAM.WEB-DL",

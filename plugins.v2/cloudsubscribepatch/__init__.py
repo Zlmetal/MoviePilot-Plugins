@@ -186,7 +186,8 @@ _RE_CAM = re.compile(
     r"枪版|抢版|枪片|抢先版|抢先体验|偷拍|盗摄|影院版|院线版"
     r"|(?<![A-Za-z])("
     r"CAM|CAMRIP|HDCAM|HDTS|HDTC|TELESYNC|TELECINE|DVDSCR|TC|TS"
-    r")(?![A-Za-z])",
+    r")(?![A-Za-z])"
+    r"|\b(?:1080|720|2160|480)[pi]?(?:TC|TS)\b",
     re.I,
 )
 
@@ -336,7 +337,7 @@ class CloudSubscribePatch(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
     # 插件版本
-    plugin_version = "1.1.45"
+    plugin_version = "1.1.46"
     # 插件作者
     plugin_author = "Zlmetal"
     # 作者主页
