@@ -129,6 +129,7 @@ _GET_DIR_PATCHED: bool = False
 _SEARCH_CAM_PATCH_FLAG = "__csp_search_cam_patched__"
 _SEARCH_CAM_PATCH_ORIGINAL = "__csp_search_cam_original__"
 _SEARCH_CAM_PATCH_ENABLED = "__csp_search_cam_enabled__"
+_SEARCH_CAM_PATCH_FILTER = "__csp_search_cam_filter__"
 # 离线任务轮询：前 30 分钟每 2 分钟看一次，之后每 10 分钟，
 # 超过上限就放弃（默认 6 小时），免得一条死链占着中转目录不放。
 _OFFLINE_POLL_FAST_SECONDS = 2 * 60
@@ -337,7 +338,7 @@ class CloudSubscribePatch(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
     # 插件版本
-    plugin_version = "1.1.46"
+    plugin_version = "1.1.48"
     # 插件作者
     plugin_author = "Zlmetal"
     # 作者主页
@@ -4403,9 +4404,13 @@ class CloudSubscribePatch(_PluginBase):
             return
         original = getattr(current, _SEARCH_CAM_PATCH_ORIGINAL, current)
         if getattr(current, _SEARCH_CAM_PATCH_FLAG, False):
-            # 包层已在位：只更新原始函数上的启用标记
-            setattr(original, _SEARCH_CAM_PATCH_ENABLED, True)
-            return
+            # 包层已在位。若它引用的过滤函数仍是本模块当前的 `_filter_cam_results`，
+            # 直接复用（幂等）；否则说明本插件重载过、旧包层闭包里还攥着旧模块的
+            # 全局（旧 _RE_CAM），必须先拆掉再用新模块的过滤逻辑重包一层。
+            if getattr(current, _SEARCH_CAM_PATCH_FILTER, None) is _filter_cam_results:
+                setattr(original, _SEARCH_CAM_PATCH_ENABLED, True)
+                return
+            SearchHandler._prepare_source_results = original
 
         setattr(original, _SEARCH_CAM_PATCH_ENABLED, True)
 
@@ -4418,6 +4423,7 @@ class CloudSubscribePatch(_PluginBase):
 
         setattr(patched_prepare, _SEARCH_CAM_PATCH_FLAG, True)
         setattr(patched_prepare, _SEARCH_CAM_PATCH_ORIGINAL, original)
+        setattr(patched_prepare, _SEARCH_CAM_PATCH_FILTER, _filter_cam_results)
         setattr(patched_prepare, "__name__", getattr(original, "__name__", "_prepare_source_results"))
         SearchHandler._prepare_source_results = patched_prepare
         logger.info("【网盘订阅智能下载补丁】已接管上游搜索结果出口：剔除枪版/抢先版候选")
@@ -4435,7 +4441,10 @@ class CloudSubscribePatch(_PluginBase):
             return
         original = getattr(current, _SEARCH_CAM_PATCH_ORIGINAL, None)
         if original is not None:
-            setattr(original, _SEARCH_CAM_PATCH_ENABLED, False)
+            try:
+                setattr(original, _SEARCH_CAM_PATCH_ENABLED, False)
+            except Exception:  # noqa: BLE001
+                pass
             logger.info("【网盘订阅智能下载补丁】已停用上游搜索结果出口的枪版过滤")
 
     @staticmethod
@@ -4445,7 +4454,10 @@ class CloudSubscribePatch(_PluginBase):
                 SearchHandler,
             )
             current = getattr(SearchHandler, "_prepare_source_results", None)
-            return bool(getattr(current, _SEARCH_CAM_PATCH_FLAG, False))
+            if not getattr(current, _SEARCH_CAM_PATCH_FLAG, False):
+                return False
+            original = getattr(current, _SEARCH_CAM_PATCH_ORIGINAL, None)
+            return bool(getattr(original, _SEARCH_CAM_PATCH_ENABLED, True))
         except Exception:  # noqa: BLE001
             return False
 
