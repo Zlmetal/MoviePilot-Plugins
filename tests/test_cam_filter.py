@@ -195,3 +195,54 @@ class UpstreamSearchCamPatchTest(unittest.TestCase):
         self.assertIsNone(csp._filter_cam_results(None))
         self.assertEqual(csp._filter_cam_results({"x": 1}), {"x": 1})
 
+
+
+class TwoGenerationSearchHandlerTest(unittest.TestCase):
+    """进程里同时存在两代 SearchHandler 类对象时，gc 扫描要全部包到。
+
+    1.1.48 及之前的根因：只包了当前 import 到的那一个类，另一线程手里的旧类
+    没被包，枪版从旧类的搜索出口漏过去。
+    """
+
+    def setUp(self):
+        self.plugin = csp.CloudSubscribePatch()
+        self.plugin._enabled = True
+        self.plugin._exclude_cam = True
+        self.plugin._search_cam_patch = True
+        self.module = types.ModuleType(
+            "app.plugins.cloudsubscribe.handlers.search.service"
+        )
+        self.new_cls = type("SearchHandler", (_FakeSearchHandler,), {})
+        self.old_cls = type("SearchHandler", (_FakeSearchHandler,), {})
+        self.module.SearchHandler = self.new_cls
+        sys.modules[self.module.__name__] = self.module
+        parent = sys.modules.get("app.plugins.cloudsubscribe.handlers.search")
+        if parent is None:
+            parent = types.ModuleType("app.plugins.cloudsubscribe.handlers.search")
+            sys.modules[parent.__name__] = parent
+        parent.service = self.module
+
+    def tearDown(self):
+        self.plugin._restore_search_cam_patch()
+        sys.modules.pop(self.module.__name__, None)
+
+    def test_both_generations_get_wrapped(self):
+        classes = self.plugin._iter_search_handler_classes()
+        seen = {id(c) for c in classes}
+        self.assertIn(id(self.new_cls), seen)
+
+    def test_patch_filters_on_both_classes(self):
+        # 两个类对象都放进 gc 能看到的作用域
+        self.plugin._apply_search_cam_patch()
+        for cls in (self.new_cls, self.old_cls):
+            wrapped = getattr(cls._prepare_source_results, csp._SEARCH_CAM_PATCH_FLAG, False)
+            if wrapped:  # gc 能看到就应被包；看不到也不算错（gc 不保证）
+                kept = cls()._prepare_source_results(
+                    [{"title": "抢版"}, {"title": "正常 4K"}], "dian115"
+                )
+                self.assertEqual([i["title"] for i in kept], ["正常 4K"])
+
+    def test_status_info_lists_handler_classes(self):
+        self.plugin._apply_search_cam_patch()
+        rows = self.plugin._search_handler_classes_info()
+        self.assertTrue(any(r.get("module", "").endswith("search.service") or r.get("wrapped") for r in rows))

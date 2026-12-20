@@ -247,7 +247,7 @@ class InstantSearchTest(unittest.TestCase):
             self.plugin._handle_subscribe_added(12)
         finally:
             csp.threading.Thread = original
-        self.assertEqual(dispatched, [(12,)])
+        self.assertEqual(dispatched, [(12, "")])
         self.assertEqual(
             self.plugin._instant_tasks["12"]["started_at"], started
         )
@@ -264,7 +264,7 @@ class InstantSearchTest(unittest.TestCase):
         """开关关掉后事件进来什么都不做。"""
         self.plugin._instant_search = False
         called = []
-        self.plugin._handle_subscribe_added = lambda sid: called.append(sid)
+        self.plugin._handle_subscribe_added = lambda sid, *a: called.append(sid)
         event = types.SimpleNamespace(event_data={"subscribe_id": 12})
         self.plugin.on_subscribe_added(event)
         self.assertEqual(called, [])
@@ -273,7 +273,7 @@ class InstantSearchTest(unittest.TestCase):
         """事件体兼容 subscribe_id / id / subscribe.id 三种写法。"""
         for payload in ({"subscribe_id": 7}, {"id": 7}, {"subscribe": {"id": 7}}):
             seen = []
-            self.plugin._handle_subscribe_added = lambda sid: seen.append(sid)
+            self.plugin._handle_subscribe_added = lambda sid, *a: seen.append(sid)
             self.plugin._instant_search = True
             self.plugin.on_subscribe_added(
                 types.SimpleNamespace(event_data=payload)

@@ -338,7 +338,7 @@ class CloudSubscribePatch(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/icons/cloud.png"
     # 插件版本
-    plugin_version = "1.1.48"
+    plugin_version = "1.1.49"
     # 插件作者
     plugin_author = "Zlmetal"
     # 作者主页
@@ -364,6 +364,10 @@ class CloudSubscribePatch(_PluginBase):
     _dry_run: bool = False
     _prefer_stable_links: bool = True
     _instant_search: bool = True
+    # 上映时间闸门：新片（上映未超过 N 天）即时检索命中后不立即转存，
+    # 转成等待窗口继续对比择优；老片照旧立即转存。N=None 表示拿不到上映日期。
+    _release_age_gate: bool = True
+    _new_release_days: int = 90
     # 缺集自动解锁：网盘里能补上缺集的只有需积分解锁的资源时，
     # 窗口内直接花一次积分解锁＋转存，不必傻等 PT 首发（PT 往往没有新集）
     _auto_unlock_missing: bool = True
@@ -433,6 +437,12 @@ class CloudSubscribePatch(_PluginBase):
         )
         self._prefer_stable_links = bool(config.get("prefer_stable_links", True))
         self._instant_search = bool(config.get("instant_search", True))
+        self._release_age_gate = bool(config.get("release_age_gate", True))
+        self._new_release_days = max(
+            0, self._as_int(config.get("new_release_days"), 90)
+        )
+        if self._new_release_days not in {30, 60, 90, 120}:
+            self._new_release_days = 90
         self._auto_unlock_missing = bool(config.get("auto_unlock_missing", True))
         self._reconcile_notes = bool(config.get("reconcile_notes", True))
         # 重载插件时把闸复位，别把上一轮的停止标记留着
@@ -580,6 +590,12 @@ class CloudSubscribePatch(_PluginBase):
             {"title": "30 积分以内", "value": 30},
             {"title": "50 积分以内", "value": 50},
             {"title": "100 积分以内", "value": 100},
+        ]
+        new_release_day_options = [
+            {"title": "30 天", "value": 30},
+            {"title": "60 天", "value": 60},
+            {"title": "90 天（三个月）", "value": 90},
+            {"title": "120 天", "value": 120},
         ]
         return [
             {
@@ -844,6 +860,44 @@ class CloudSubscribePatch(_PluginBase):
                         "content": [
                             {
                                 "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "release_age_gate",
+                                            "label": "新片走等待对比（按上映时间）",
+                                            "hint": "开启后：上映未超过下面天数的新片，即使即时检索命中网盘资源也不立即转存，"
+                                                    "而是转成等待窗口继续对比择优、到期转最优；超过天数的老片照旧立即转存。"
+                                                    "拿不到上映日期时按老片处理（立即转存）",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VSelect",
+                                        "props": {
+                                            "model": "new_release_days",
+                                            "label": "新片判定天数",
+                                            "items": new_release_day_options,
+                                            "hint": "上映距今不足这个天数算新片，走等待对比；超过算老片，立即转存",
+                                            "persistent-hint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
                                 "props": {"cols": 12},
                                 "content": [
                                     {
@@ -1036,6 +1090,8 @@ class CloudSubscribePatch(_PluginBase):
             "max_unlock_points": 0,
             "prefer_stable_links": True,
             "instant_search": True,
+            "release_age_gate": True,
+            "new_release_days": 90,
             "auto_unlock_missing": True,
             "reconcile_notes": True,
             "fix_media_dir": True,
@@ -1155,10 +1211,13 @@ class CloudSubscribePatch(_PluginBase):
                     "wait_hours": self._wait_hours,
                     "prefer_stable_links": self._prefer_stable_links,
                     "instant_search": self._instant_search,
+                    "release_age_gate": self._release_age_gate,
+                    "new_release_days": self._new_release_days,
                     "exclude_cam": self._exclude_cam,
                     "search_cam_patch": {
                         "enabled": bool(self._search_cam_patch),
                         "patched": bool(self._search_cam_patched()),
+                        "handler_classes": self._search_handler_classes_info(),
                     },
                     "instant_max_concurrent": self._instant_max_concurrent,
                     "instant_gate_interval": self._instant_gate_interval,
@@ -1486,10 +1545,17 @@ class CloudSubscribePatch(_PluginBase):
             f"dry_run={self._dry_run} instant={self._instant_search}"
         )
         event_data = getattr(event, "event_data", None) or {}
+        # 上映日期从事件的 mediainfo 里取（订阅新增那一刻的识别结果最全），
+        # 传给即时检索线程判断老片/新片
+        release_date = ""
+        mediainfo_payload = event_data.get("mediainfo")
+        if isinstance(mediainfo_payload, dict):
+            release_date = str(mediainfo_payload.get("release_date") or "").strip()
         self._trace(
             "event",
             subscribe_id=event_data.get("subscribe_id"),
             username=event_data.get("username"),
+            release_date=release_date,
         )
         if not self._enabled or self._dry_run or not self._instant_search:
             return
@@ -1504,7 +1570,7 @@ class CloudSubscribePatch(_PluginBase):
         if sid <= 0:
             return
         try:
-            self._handle_subscribe_added(sid)
+            self._handle_subscribe_added(sid, release_date)
         except Exception as error:
             logger.error(f"【网盘订阅智能下载补丁】处理新增订阅事件异常：{error}")
 
@@ -1631,7 +1697,7 @@ class CloudSubscribePatch(_PluginBase):
         self._trace("upstream_check", takes=takes, active=active, result=result)
         return result
 
-    def _handle_subscribe_added(self, sid: int) -> None:
+    def _handle_subscribe_added(self, sid: int, release_date: str = "") -> None:
         cloud = self._cloud_plugin()
         if not cloud:
             logger.info("【网盘订阅智能下载补丁】网盘订阅助手未运行，跳过即时检索")
@@ -1657,12 +1723,12 @@ class CloudSubscribePatch(_PluginBase):
             self._instant_tasks[key] = {"sid": sid, "started_at": now}
         threading.Thread(
             target=self._instant_worker,
-            args=(sid,),
+            args=(sid, release_date),
             daemon=True,
             name=f"cloudsubscribe-patch-instant-{sid}",
         ).start()
 
-    def _instant_worker(self, sid: int) -> None:
+    def _instant_worker(self, sid: int, release_date: str = "") -> None:
         """新增订阅的即时检索线程：搜网盘 → 按评分+缺集覆盖排序 → 直接提交。"""
         key = str(sid)
         name = key
@@ -1737,6 +1803,59 @@ class CloudSubscribePatch(_PluginBase):
                     return
             ranked = alive[:5]
             best = ranked[0]
+            # 上映时间闸门：新片（上映未超过 N 天）即使即时命中也不立即转存，
+            # 转成正式等待窗口继续对比择优、到期转最优；老片照旧立即转存。
+            is_new, age_days = self._is_new_release(subscribe, release_date)
+            if is_new:
+                now = time.time()
+                key = str(sid)
+                with self._lock:
+                    existing = self._windows.get(key)
+                    if existing and float(existing.get("expire_at") or 0) > now:
+                        # 已经有窗口在等了，别覆盖
+                        self._trace(
+                            "instant_new_window_exists", sid=sid, name=name,
+                            age_days=age_days,
+                        )
+                        return
+                    formal_window = {
+                        "sid": sid,
+                        "name": name,
+                        "type": media_type.value,
+                        "season": season,
+                        "episodes": missing or None,
+                        "start_at": now,
+                        "expire_at": now + self._wait_hours * 3600,
+                        "opened_by": "订阅新增即时检索（新片，走等待对比）",
+                        "best": best,
+                        "ranked": list(ranked),
+                        "searches": 1,
+                        "release_age_days": age_days,
+                    }
+                    self._windows[key] = formal_window
+                    self._persist()
+                self._trace(
+                    "instant_new_to_window", sid=sid, name=name,
+                    age_days=age_days, days=self._new_release_days,
+                    best=best.get("title"), score=best.get("score"),
+                )
+                logger.info(
+                    f"【网盘订阅智能下载补丁】{name} 是新片（上映 {age_days} 天，"
+                    f"未超过 {self._new_release_days} 天），即时检索虽命中 "
+                    f"{best.get('title')}，但转为等待窗口继续对比择优、到期转最优"
+                )
+                if self._notify:
+                    self.post_message(
+                        mtype="订阅",
+                        title="【智能下载】新片先等对比",
+                        text=(
+                            f"{name}\n"
+                            f"上映 {age_days} 天（未超过 {self._new_release_days} 天），"
+                            f"先不立即转存，进入 {self._wait_hours:g} 小时等待窗口继续对比，"
+                            f"到期转存最优版本。"
+                        ),
+                    )
+                return
             logger.info(
                 f"【网盘订阅智能下载补丁】{name} 订阅新增即时检索命中："
                 f"{best.get('title')}（{best.get('tier_text')}，评分 {best.get('score')}），直接提交"
@@ -1756,6 +1875,45 @@ class CloudSubscribePatch(_PluginBase):
                     # 留着 started_at 做 10 分钟幂等，别让同步/异步双播重复搜一次
                     task["finished_at"] = time.time()
                     self._instant_tasks[key] = task
+
+    def _is_new_release(
+            self, subscribe: Any, release_date: str = ""
+    ) -> Tuple[bool, Optional[int]]:
+        """判断订阅是否为「新片」：上映距今不足 N 天。
+
+        release_date 优先用 SubscribeAdded 事件 payload 里的（订阅新增那一刻最全），
+        拿不到再退回订阅卡自身。返回 ``(是否新片, 上映天数)``；天数算不出来时
+        按老片处理（立即转存），避免把补片/老片卡进等待窗口。
+        """
+        if not self._release_age_gate:
+            return False, None
+        date_str = str(release_date or "").strip()
+        if not date_str:
+            try:
+                date_str = str(getattr(subscribe, "release_date", "") or "").strip()
+            except Exception:
+                date_str = ""
+        if not date_str:
+            return False, None
+        try:
+            # release_date 形如 2026-04-22 / 2026-04 / 2026，取到日即可
+            raw = date_str[:10].strip()
+            if len(raw) >= 10:
+                released = datetime.strptime(raw[:10], "%Y-%m-%d").date()
+            elif len(raw) == 7:
+                released = datetime.strptime(raw, "%Y-%m").date()
+            elif len(raw) == 4:
+                released = datetime.strptime(raw, "%Y").date()
+            else:
+                return False, None
+            today = datetime.now(pytz.timezone(settings.TZ)).date()
+            age_days = (today - released).days
+        except Exception as error:
+            logger.debug(
+                f"【网盘订阅智能下载补丁】上映日期解析失败（{date_str}）：{error}，按老片处理"
+            )
+            return False, None
+        return age_days < self._new_release_days, age_days
 
     def _instant_missing_episodes(
             self, cloud: Any, subscribe: Any
@@ -4389,34 +4547,91 @@ class CloudSubscribePatch(_PluginBase):
 
         上游同步链自己搜到的候选（含读缓存、直连转存）不经过本插件
         _score_candidate，只有套在它自己的结果出口上才拦得住。
-        包装层只建一次；开关/重载都只改写原始函数上的 `_ENABLED` 标记，
-        这样即使模块被重新导入、拿到的仍是带标记的包层也不会叠加。
+
+        关键：进程里可能同时存在两代 SearchHandler 类对象（上游被单独重载、
+        旧 module 的类对象还被旧线程里的 handler 引用）。只包当前 import 到的
+        那一个不够——另一线程手里的旧类没被包，枪版就是从那条链漏过去的。
+        所以这里用 gc 扫描出所有 SearchHandler 类对象逐个包，并对 live 实例
+        再做一层实例级绑定兜底。
+
+        幂等：包层只建一次；开关/重载只改写原始函数上的 `_ENABLED` 标记。
         """
+        changed = 0
+        for handler_cls in self._iter_search_handler_classes():
+            if self._patch_one_search_class(handler_cls):
+                changed += 1
+        # 实例级兜底：live handler 若属于某个没被上面扫到的类，直接绑到实例上
+        try:
+            cloud = self._cloud_plugin()
+            handler = getattr(cloud, "_search_handler", None) if cloud else None
+            if handler is not None:
+                self._patch_one_search_instance(handler)
+        except Exception as error:  # noqa: BLE001
+            logger.debug(f"【网盘订阅智能下载补丁】实例级枪版过滤绑定跳过：{error}")
+        if changed:
+            logger.info(
+                f"【网盘订阅智能下载补丁】已接管上游搜索结果出口："
+                f"剔除枪版/抢先版候选（{changed} 个 SearchHandler 类）"
+            )
+
+    def _iter_search_handler_classes(self) -> List[Any]:
+        """列出进程里所有 SearchHandler 类对象（含被重载淘汰的旧类）。"""
+        classes: List[Any] = []
+        seen = set()
+
+        def add(cls: Any) -> None:
+            if (
+                    isinstance(cls, type)
+                    and cls.__name__ == "SearchHandler"
+                    and hasattr(cls, "_prepare_source_results")
+                    and id(cls) not in seen
+            ):
+                seen.add(id(cls))
+                classes.append(cls)
+
+        # 1) 当前 import 到的
         try:
             from app.plugins.cloudsubscribe.handlers.search.service import (
                 SearchHandler,
             )
+            add(SearchHandler)
         except Exception as error:  # noqa: BLE001
             logger.debug(f"【网盘订阅智能下载补丁】导入上游 SearchHandler 失败：{error}")
-            return
-        current = getattr(SearchHandler, "_prepare_source_results", None)
+        # 2) live 实例的类（可能与 1) 不同代）
+        try:
+            cloud = self._cloud_plugin()
+            handler = getattr(cloud, "_search_handler", None) if cloud else None
+            if handler is not None:
+                add(type(handler))
+        except Exception:  # noqa: BLE001
+            pass
+        # 3) gc 扫描所有还活着的两代类对象
+        try:
+            import gc
+            for obj in gc.get_objects():
+                add(obj)
+        except Exception as error:  # noqa: BLE001
+            logger.debug(f"【网盘订阅智能下载补丁】gc 扫描 SearchHandler 失败：{error}")
+        return classes
+
+    def _patch_one_search_class(self, handler_cls: Any) -> bool:
+        """给单个 SearchHandler 类包上枪版过滤，返回是否新装了包层。"""
+        current = getattr(handler_cls, "_prepare_source_results", None)
         if current is None:
-            return
+            return False
         original = getattr(current, _SEARCH_CAM_PATCH_ORIGINAL, current)
         if getattr(current, _SEARCH_CAM_PATCH_FLAG, False):
-            # 包层已在位。若它引用的过滤函数仍是本模块当前的 `_filter_cam_results`，
-            # 直接复用（幂等）；否则说明本插件重载过、旧包层闭包里还攥着旧模块的
-            # 全局（旧 _RE_CAM），必须先拆掉再用新模块的过滤逻辑重包一层。
+            # 包层已在位。若过滤函数仍是本模块当前的，直接复用（幂等）；
+            # 否则说明本插件重载过、旧包层闭包攥着旧模块的 _RE_CAM，重包。
             if getattr(current, _SEARCH_CAM_PATCH_FILTER, None) is _filter_cam_results:
                 setattr(original, _SEARCH_CAM_PATCH_ENABLED, True)
-                return
-            SearchHandler._prepare_source_results = original
+                return False
+            setattr(handler_cls, "_prepare_source_results", original)
 
         setattr(original, _SEARCH_CAM_PATCH_ENABLED, True)
 
         def patched_prepare(handler_self, results=None, *args, **kwargs):  # noqa: ANN001
             prepared = original(handler_self, results, *args, **kwargs)
-            # 开关挂在原始函数上：还原/重载只改标记，不拆包层
             if getattr(original, _SEARCH_CAM_PATCH_ENABLED, True):
                 return _filter_cam_results(prepared)
             return prepared
@@ -4425,41 +4640,104 @@ class CloudSubscribePatch(_PluginBase):
         setattr(patched_prepare, _SEARCH_CAM_PATCH_ORIGINAL, original)
         setattr(patched_prepare, _SEARCH_CAM_PATCH_FILTER, _filter_cam_results)
         setattr(patched_prepare, "__name__", getattr(original, "__name__", "_prepare_source_results"))
-        SearchHandler._prepare_source_results = patched_prepare
-        logger.info("【网盘订阅智能下载补丁】已接管上游搜索结果出口：剔除枪版/抢先版候选")
+        setattr(handler_cls, "_prepare_source_results", patched_prepare)
+        return True
+
+    def _patch_one_search_instance(self, handler: Any) -> None:
+        """给 live SearchHandler 实例绑一份实例级枪版过滤（覆盖类方法查找）。"""
+        current = getattr(type(handler), "_prepare_source_results", None)
+        if current is None:
+            return
+        original = getattr(current, _SEARCH_CAM_PATCH_ORIGINAL, current)
+        # 已经有类级包层的话，实例会继承到，不必重复绑
+        bound = getattr(handler, "_prepare_source_results", None)
+        if getattr(bound, _SEARCH_CAM_PATCH_FLAG, False):
+            return
+
+        def instance_prepare(results=None, *args, **kwargs):  # noqa: ANN001
+            prepared = original(handler, results, *args, **kwargs)
+            if getattr(original, _SEARCH_CAM_PATCH_ENABLED, True):
+                return _filter_cam_results(prepared)
+            return prepared
+
+        setattr(instance_prepare, _SEARCH_CAM_PATCH_FLAG, True)
+        setattr(instance_prepare, _SEARCH_CAM_PATCH_ORIGINAL, original)
+        setattr(handler, "_prepare_source_results", instance_prepare)
 
     def _restore_search_cam_patch(self) -> None:
         """把上游 SearchHandler._prepare_source_results 还原成原始实现。"""
+        for handler_cls in self._iter_search_handler_classes():
+            current = getattr(handler_cls, "_prepare_source_results", None)
+            if not getattr(current, _SEARCH_CAM_PATCH_FLAG, False):
+                continue
+            original = getattr(current, _SEARCH_CAM_PATCH_ORIGINAL, None)
+            if original is not None:
+                try:
+                    setattr(original, _SEARCH_CAM_PATCH_ENABLED, False)
+                except Exception:  # noqa: BLE001
+                    pass
+        # 实例级包层也停掉
         try:
-            from app.plugins.cloudsubscribe.handlers.search.service import (
-                SearchHandler,
-            )
+            cloud = self._cloud_plugin()
+            handler = getattr(cloud, "_search_handler", None) if cloud else None
+            if handler is not None:
+                bound = getattr(handler, "_prepare_source_results", None)
+                if getattr(bound, _SEARCH_CAM_PATCH_FLAG, False):
+                    original = getattr(bound, _SEARCH_CAM_PATCH_ORIGINAL, None)
+                    if original is not None:
+                        try:
+                            delattr(handler, "_prepare_source_results")
+                        except Exception:  # noqa: BLE001
+                            pass
         except Exception:  # noqa: BLE001
-            return
-        current = getattr(SearchHandler, "_prepare_source_results", None)
-        if not getattr(current, _SEARCH_CAM_PATCH_FLAG, False):
-            return
-        original = getattr(current, _SEARCH_CAM_PATCH_ORIGINAL, None)
-        if original is not None:
-            try:
-                setattr(original, _SEARCH_CAM_PATCH_ENABLED, False)
-            except Exception:  # noqa: BLE001
-                pass
-            logger.info("【网盘订阅智能下载补丁】已停用上游搜索结果出口的枪版过滤")
+            pass
+        logger.info("【网盘订阅智能下载补丁】已停用上游搜索结果出口的枪版过滤")
 
     @staticmethod
     def _search_cam_patched() -> bool:
+        """任意一个 SearchHandler 类被包且启用，就算补丁在位。"""
         try:
             from app.plugins.cloudsubscribe.handlers.search.service import (
                 SearchHandler,
             )
-            current = getattr(SearchHandler, "_prepare_source_results", None)
-            if not getattr(current, _SEARCH_CAM_PATCH_FLAG, False):
-                return False
-            original = getattr(current, _SEARCH_CAM_PATCH_ORIGINAL, None)
-            return bool(getattr(original, _SEARCH_CAM_PATCH_ENABLED, True))
+            for handler_cls in {SearchHandler} | {
+                    obj for obj in __import__("gc").get_objects()
+                    if isinstance(obj, type) and obj.__name__ == "SearchHandler"
+            }:
+                current = getattr(handler_cls, "_prepare_source_results", None)
+                if not getattr(current, _SEARCH_CAM_PATCH_FLAG, False):
+                    continue
+                original = getattr(current, _SEARCH_CAM_PATCH_ORIGINAL, None)
+                if bool(getattr(original, _SEARCH_CAM_PATCH_ENABLED, True)):
+                    return True
+            return False
         except Exception:  # noqa: BLE001
             return False
+
+    @staticmethod
+    def _search_handler_classes_info() -> List[Dict[str, Any]]:
+        """诊断用：列出进程里所有 SearchHandler 类对象的包层状态。"""
+        rows: List[Dict[str, Any]] = []
+        try:
+            import gc
+            seen = set()
+            for obj in gc.get_objects():
+                if not (isinstance(obj, type) and obj.__name__ == "SearchHandler"):
+                    continue
+                if id(obj) in seen or not hasattr(obj, "_prepare_source_results"):
+                    continue
+                seen.add(id(obj))
+                current = getattr(obj, "_prepare_source_results", None)
+                original = getattr(current, _SEARCH_CAM_PATCH_ORIGINAL, None)
+                rows.append({
+                    "id": id(obj),
+                    "module": str(getattr(obj, "__module__", "") or ""),
+                    "wrapped": bool(getattr(current, _SEARCH_CAM_PATCH_FLAG, False)),
+                    "enabled": bool(getattr(original, _SEARCH_CAM_PATCH_ENABLED, True)),
+                })
+        except Exception:  # noqa: BLE001
+            pass
+        return rows
 
     def _cloud_plugin(self) -> Optional[Any]:
         """取「网盘订阅助手」插件实例。"""
